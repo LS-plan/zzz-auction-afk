@@ -1,0 +1,64 @@
+screen_id: auction_afk_main
+screen_name: 拍卖挂机-主流程画面
+pc_alt: false
+area_list:
+  - area_name: 大厅-大众场卡片
+    pc_rect: [280, 620, 710, 845]
+    text: 大众场
+  - area_name: 大厅-新贵场卡片
+    pc_rect: [750, 620, 1170, 845]
+    text: 新贵场
+  - area_name: 大厅-富豪场卡片
+    pc_rect: [1220, 620, 1650, 845]
+    text: 富豪场
+  - area_name: 大厅-匹配按钮
+    pc_rect: [1480, 910, 1810, 1005]
+    text: 匹配
+  - area_name: 大厅-余额区域
+    pc_rect: [1150, 910, 1480, 1005]
+    text: ""
+  - area_name: 匹配-拒绝按钮
+    pc_rect: [670, 760, 945, 825]
+    text: 拒绝
+  - area_name: 匹配-准备按钮
+    pc_rect: [975, 760, 1250, 825]
+    text: 准备
+  - area_name: 选人-确定按钮
+    pc_rect: [1160, 740, 1520, 830]
+    text: 确定
+  - area_name: 局内-参考估值顶部区
+    pc_rect: [380, 100, 960, 235]
+    text: ""
+  - area_name: 局内-盲盒棋盘区
+    pc_rect: [266, 236, 1078, 914]
+    text: ""
+  - area_name: 局内-右侧信息面板
+    pc_rect: [1080, 145, 1850, 960]
+    text: ""
+  - area_name: 局内-线索卡位1购买
+    pc_rect: [1578, 390, 1785, 441]
+    text: 购买
+  - area_name: 局内-线索卡位2购买
+    pc_rect: [1578, 608, 1785, 659]
+    text: 购买
+  - area_name: 局内-线索卡位3购买
+    pc_rect: [1578, 825, 1785, 876]
+    text: 购买
+  - area_name: 局内-提前竞拍按钮
+    pc_rect: [807, 975, 1095, 1050]
+    text: 提前竞拍
+  - area_name: 局内-右下继续按钮
+    pc_rect: [1505, 958, 1808, 1034]
+    text: 继续
+  - area_name: 终局-最低出价按钮
+    pc_rect: [1167, 958, 1467, 1040]
+    text: 最低出价
+  - area_name: 终局-确认出价按钮
+    pc_rect: [1497, 958, 1797, 1040]
+    text: 确认出价
+  - area_name: 终局-排行榜报价区
+    pc_rect: [1080, 220, 1820, 780]
+    text: ""
+  - area_name: 结算-下一步按钮
+    pc_rect: [780, 890, 1140, 990]
+    text: 下一步

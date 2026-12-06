@@ -1,0 +1,888 @@
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from one_dragon.base.geometry.point import Point
+from one_dragon.base.operation.operation_edge import node_from
+from one_dragon.base.operation.operation_node import operation_node
+from one_dragon.base.operation.operation_notify import NotifyTiming, node_notify
+from one_dragon.base.operation.operation_round_result import OperationRoundResult
+from one_dragon.utils.log_utils import log
+from zzz_od.application.zzz_application import ZApplication
+from zzz_od.operation.back_to_normal_world import BackToNormalWorld
+
+from . import const
+from .config import AuctionAfkConfig
+from .input_helper import smart_click_point, smart_tap_key
+from .predictor_bridge import PredictorBridgeClient
+from .state_parser import (
+    AGENT_OCR_NAMES,
+    ARENA_DISPLAY_NAMES,
+    ActionInstruction,
+    CommandType,
+    FinalBidSnapshot,
+    FrameObservation,
+    detect_bought_clue_this_round,
+    detect_phase_and_round,
+    extract_lobby_coins,
+    parse_final_bid_snapshot,
+    parse_ref_range_from_header,
+    parse_settlement_snapshot,
+    parse_shop_clue_cards_from_ocr,
+    plan_next_instruction,
+)
+from .vision_scanner import (
+    REF_H,
+    REF_W,
+    ROI_HEADER_REF,
+    ROI_RIGHT_PANEL,
+    FrameDiffGate,
+    is_auction_slot_leading,
+    is_continue_btn_enabled,
+    is_player1_ready_clue,
+    is_player1_ready_match,
+    is_screen_black,
+    quick_scan_board_hsv,
+)
+
+if TYPE_CHECKING:
+    from zzz_od.context.zzz_context import ZContext
+
+StatsWriter = Callable[[str, str, bool, bool, int], None]
+
+
+class AuctionAfkApp(ZApplication):
+    """拍卖大亨全自动游玩与挂机多节点状态机（支持新贵场·叶瞬光 × 本地预测器双端闭环）。
+
+    节点流转：
+    检测当前画面 -> 进入拍卖大厅(F2贝果计划) / 大厅选场匹配 / 等待匹配准备 /
+    选择代理人(叶瞬光等12角色) / 线索购买决策(EVSI买线索或跳过) /
+    线索抢拍决策(安全上限跟价) / 终局跟拍决策(预测器动态上限+ref_min保底) /
+    结算归档返回(回传真值+复盘截屏) / 任务完成。
+    """
+
+    def __init__(
+        self,
+        ctx: ZContext,
+        config: AuctionAfkConfig,
+        stats_writer: StatsWriter | None = None,
+    ) -> None:
+        ZApplication.__init__(
+            self,
+            ctx=ctx,
+            app_id=const.APP_ID,
+            op_name=const.APP_NAME,
+            node_max_retry_times=60,
+        )
+        self.config: AuctionAfkConfig = config
+        self.stats_writer: StatsWriter | None = stats_writer
+
+        self._started_logged: bool = False
+        self.completed_matches: int = 0
+        self.match_click_ts: float = 0.0
+        self.match_ready_clicked: bool = False
+        self.saw_match_popup: bool = False
+        self.last_bid_submit_ts: float = 0.0
+        self.bid_cooldown_sec: float = 0.0
+        self.last_auction_bid_ts: float = 0.0
+        self.auction_cooldown_sec: float = 0.0
+        self.last_clue_skip_ts: float = 0.0
+        self.clue_skipped_rounds: set[int] = set()
+        self.clue_bought_rounds: set[int] = set()
+        self.settlement_recorded_for_match: bool = False
+        self.match_ref_min: int = 0
+        self.match_ref_max: int = 0
+        self.match_max_observed_bid: int = 0
+        self.unknown_streak: int = 0
+        self.nav_non_world_streak: int = 0
+        self._last_hud_log_ts: float = 0.0
+        self._last_hud_msg: str = ""
+        self._last_ocr_map: dict = {}
+        self._frame_gate = FrameDiffGate(threshold=1.15)
+        self._idle_skip_streak: int = 0
+        self._bridge = PredictorBridgeClient(base_url=config.predictor_url)
+
+    def _reset_match_state(self) -> None:
+        """新开一局或退回大厅时清理单局状态，避免跨局串数据。"""
+        self.settlement_recorded_for_match = False
+        self.match_ready_clicked = False
+        self.saw_match_popup = False
+        self.match_ref_min = 0
+        self.match_ref_max = 0
+        self.match_max_observed_bid = 0
+        self.last_bid_submit_ts = 0.0
+        self.bid_cooldown_sec = 0.0
+        self.last_auction_bid_ts = 0.0
+        self.auction_cooldown_sec = 0.0
+        self.last_clue_skip_ts = 0.0
+        self.clue_skipped_rounds.clear()
+        self.clue_bought_rounds.clear()
+        self._frame_gate.reset()
+        self._idle_skip_streak = 0
+
+    def _log_sync(self, msg: str, *, force: bool = False) -> None:
+        """统一日志输出（兼具 Overlay 左下角 15 秒防淡出保活心跳，每 9 秒至少刷新一次）。"""
+        now = time.monotonic()
+        if force or msg != self._last_hud_msg or (now - self._last_hud_log_ts >= 9.0):
+            log.info(f"[拍卖挂机] {msg}")
+            self._last_hud_msg = msg
+            self._last_hud_log_ts = now
+
+    def _ocr_roi(self, rect_1080: tuple[int, int, int, int] | None = None) -> tuple[list[str], dict]:
+        """对整帧或指定 1080p 裁剪区域运行 OCR，返回文本列表与原始框字典。"""
+        img = self.last_screenshot
+        if img is None or img.size == 0:
+            return [], {}
+        if rect_1080 is not None:
+            h, w = img.shape[:2]
+            sx, sy = w / float(REF_W), h / float(REF_H)
+            x0, y0, x1, y1 = rect_1080
+            crop = img[
+                max(0, int(y0 * sy)) : min(h, int(y1 * sy)),
+                max(0, int(x0 * sx)) : min(w, int(x1 * sx)),
+            ]
+            if crop.size > 0:
+                img = crop
+        ocr_map = self.ctx.ocr.run_ocr(img) or {}
+        texts = [str(k).strip() for k in ocr_map if str(k).strip()]
+        return texts, ocr_map
+
+    def _find_ocr_center(self, ocr_map: dict, keywords: tuple[str, ...]) -> Point | None:
+        """从整帧 OCR 结果中查找首个匹配关键词的中心点（自动归一到 1920x1080）。"""
+        img = self.last_screenshot
+        h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+        sx, sy = REF_W / float(w), REF_H / float(h)
+        for kw in keywords:
+            for text, mrl in ocr_map.items():
+                if kw in str(text) and getattr(mrl, "max", None) is not None:
+                    c = mrl.max.center
+                    return Point(int(round(c.x * sx)), int(round(c.y * sy)))
+        return None
+
+    def _click_area_smart(self, area_name: str) -> bool:
+        """按画面配置区域中心执行免抢焦点自适应点击。"""
+        area = self.ctx.screen_loader.get_area("拍卖挂机-主流程画面", area_name)
+        if area is None:
+            log.warning(f"[拍卖挂机] 未找到画面区域: {area_name}")
+            return False
+        return smart_click_point(
+            self.ctx,
+            area.center,
+            prefer_bg_virtual=self.config.enable_bg_virtual_click,
+        )
+
+    def _click_ocr_or_area(
+        self,
+        keywords: tuple[str, ...],
+        fallback_area: str = "",
+        *,
+        reuse_ocr_map: dict | None = None,
+    ) -> bool:
+        """优先按 OCR 精确定位目标文本，失败时回退至标定区域；全程免抢焦点。"""
+        ocr_map = reuse_ocr_map if reuse_ocr_map is not None else self._ocr_roi(None)[1]
+        pt = self._find_ocr_center(ocr_map, keywords)
+        if pt is not None:
+            return smart_click_point(
+                self.ctx,
+                pt,
+                prefer_bg_virtual=self.config.enable_bg_virtual_click,
+            )
+        if fallback_area:
+            return self._click_area_smart(fallback_area)
+        return False
+
+    def _effective_agent_id(self) -> str | None:
+        if self.config.strategy == "nicole_pressure_310w":
+            return "nicole"
+        ag = self.config.preferred_agent
+        return ag if ag and ag != "keep" else None
+
+    def _observe_frame(self, *, request_decision: bool = False) -> FrameObservation:
+        """感知层：整帧/分区 OCR + 绿勾与按钮亮暗检测 + 12×10 快扫 + 预测器双向联动。"""
+        full_texts, ocr_map = self._ocr_roi(None)
+        self._last_ocr_map = ocr_map
+        phase, round_num = detect_phase_and_round(full_texts)
+
+        if phase == "LOBBY":
+            if self.config.enable_predictor_bridge:
+                self._bridge.push_async(
+                    {
+                        "source": "onedragon_auction_afk",
+                        "phase": "LOBBY",
+                        "round_num": 0,
+                        "arena": self.config.effective_arena,
+                        "agent_id": self._effective_agent_id(),
+                    }
+                )
+            return FrameObservation(
+                phase=phase,
+                round_num=0,
+                lobby_coins=extract_lobby_coins(full_texts),
+            )
+
+        if phase == "MATCH_POPUP":
+            return FrameObservation(
+                phase=phase,
+                round_num=0,
+                player1_ready=is_player1_ready_match(self.last_screenshot),
+            )
+
+        if phase == "SETTLEMENT":
+            return FrameObservation(
+                phase=phase,
+                round_num=4,
+                settlement=parse_settlement_snapshot(full_texts),
+            )
+
+        if phase in ("CLUE_BUY", "CLUE_AUCTION", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
+            header_texts, _ = self._ocr_roi(ROI_HEADER_REF)
+            ref_min_now, ref_max_now = parse_ref_range_from_header(header_texts)
+            if (
+                round_num == 1
+                and self.match_ref_min > 0
+                and 0 < ref_min_now < self.match_ref_min * 0.5
+            ):
+                self._reset_match_state()
+            if ref_min_now > self.match_ref_min:
+                self.match_ref_min = ref_min_now
+            if ref_max_now > 0 and (self.match_ref_max == 0 or ref_max_now < self.match_ref_max):
+                self.match_ref_max = ref_max_now
+
+            board_stats = quick_scan_board_hsv(self.last_screenshot)
+            p1_ready = is_player1_ready_clue(self.last_screenshot)
+            cont_enabled = is_continue_btn_enabled(self.last_screenshot)
+            joined_full = " ".join(full_texts)
+            skill_triggered = ("品类揭示" in joined_full) or (
+                self._effective_agent_id() == "yeshunguang" and round_num >= 1
+            )
+
+            img = self.last_screenshot
+            img_h, img_w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+
+            shop_clues = ()
+            bought_clue = False
+            if phase in ("CLUE_BUY", "CLUE_AUCTION"):
+                lead_slots = {
+                    s for s in (1, 2, 3) if is_auction_slot_leading(self.last_screenshot, s)
+                }
+                shop_clues = parse_shop_clue_cards_from_ocr(
+                    ocr_map,
+                    img_w=img_w,
+                    img_h=img_h,
+                    leading_slots=lead_slots,
+                )
+                if phase == "CLUE_BUY":
+                    bought_clue = detect_bought_clue_this_round(full_texts)
+
+            final_snap = None
+            if phase == "FINAL_BID":
+                right_texts, _ = self._ocr_roi(ROI_RIGHT_PANEL)
+                raw_snap = parse_final_bid_snapshot(
+                    right_texts or full_texts,
+                    arena_key=self.config.effective_arena,
+                )
+                if raw_snap.highest_bid > self.match_max_observed_bid:
+                    self.match_max_observed_bid = raw_snap.highest_bid
+                eff_highest = max(raw_snap.highest_bid, self.match_max_observed_bid)
+                final_snap = FinalBidSnapshot(
+                    highest_bid=eff_highest,
+                    my_bid=raw_snap.my_bid,
+                    is_leading=raw_snap.is_leading,
+                    bid_chances_left=raw_snap.bid_chances_left,
+                )
+
+            bridge_payload = {
+                "source": "onedragon_auction_afk",
+                "phase": phase,
+                "round_num": round_num,
+                "arena": self.config.effective_arena,
+                "ref_min": self.match_ref_min if self.match_ref_min > 0 else None,
+                "ref_max": self.match_ref_max if self.match_ref_max > 0 else None,
+                "highest_bid": final_snap.highest_bid if final_snap else None,
+                "my_bid": final_snap.my_bid if final_snap else None,
+                "is_leading": final_snap.is_leading if final_snap else None,
+                "bid_chances_left": final_snap.bid_chances_left if final_snap else None,
+                "agent_id": self._effective_agent_id(),
+                "skill_triggered": skill_triggered,
+                "shop_clues": [c.to_bridge_dict() for c in shop_clues],
+                "risk_profile": self.config.predictor_risk_profile,
+                "max_clue_buy_cost": self.config.max_clue_buy_cost,
+                "max_clue_auction_cost": self.config.max_clue_auction_cost,
+            }
+
+            predictor_decision = None
+            if self.config.enable_predictor_bridge:
+                if request_decision and self.config.strategy == "predictor_smart_play":
+                    predictor_decision = self._bridge.request_decision(
+                        bridge_payload,
+                        screen_rgb=self.last_screenshot,
+                    )
+                else:
+                    self._bridge.push_async(bridge_payload)
+
+            return FrameObservation(
+                phase=phase,
+                round_num=round_num,
+                ref_min=self.match_ref_min,
+                ref_max=self.match_ref_max,
+                final_bid=final_snap,
+                board_stats=board_stats,
+                player1_ready=p1_ready,
+                continue_btn_enabled=cont_enabled,
+                shop_clues=shop_clues,
+                bought_clue_this_round=bought_clue,
+                skill_triggered=skill_triggered,
+                predictor_decision=predictor_decision,
+            )
+
+        return FrameObservation(phase=phase, round_num=round_num)
+
+    def _check_target_reached(self) -> bool:
+        target = self.config.target_matches
+        return target > 0 and self.completed_matches >= target
+
+    # ------------------------------------------------------------------
+    # 节点 1：检测当前画面（总路由入口）
+    # ------------------------------------------------------------------
+    @node_from(from_name="进入拍卖大厅", status="回到检测")
+    @node_from(from_name="大厅选场匹配", status="回到检测")
+    @node_from(from_name="等待匹配准备", status="已进入对局")
+    @node_from(from_name="选择代理人", status="回到检测")
+    @node_from(from_name="线索购买决策", status="回到检测")
+    @node_from(from_name="线索抢拍决策", status="回到检测")
+    @node_from(from_name="终局跟拍决策", status="回到检测")
+    @node_from(from_name="结算归档返回", status="回到检测")
+    @operation_node(name="检测当前画面", is_start_node=True, node_max_retry_times=60)
+    def detect_screen(self) -> OperationRoundResult:
+        if not self._started_logged:
+            self._started_logged = True
+            arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, "新贵场")
+            agent_cn = AGENT_OCR_NAMES.get(self._effective_agent_id() or "", "当前角色")
+            target = self.config.target_matches
+            target_str = "无限挂机" if target <= 0 else f"{target} 局"
+            health = self._bridge.check_health() if self.config.enable_predictor_bridge else None
+            bridge_str = (
+                f"在线(图鉴{health.get('sprites_loaded', 0)}图标)"
+                if health
+                else "未检测到本地服务(将自动降级保底)"
+            )
+            self._log_sync(
+                f"启动 | 策略={self.config.strategy} | 场次={arena_cn} | 代理人={agent_cn} | "
+                f"预测器={bridge_str} | 风险={self.config.predictor_risk_profile} | 目标={target_str}",
+                force=True,
+            )
+
+        if self._check_target_reached():
+            return self.round_success(status="达到目标局数")
+
+        if is_screen_black(self.last_screenshot):
+            self._log_sync("检测到黑屏或窗口已最小化，请保持游戏非最小化（可放后台被遮挡）")
+            return self.round_wait(status="等待有效游戏画面", wait=1.5)
+
+        obs = self._observe_frame()
+        if obs.phase == "LOBBY":
+            self.unknown_streak = 0
+            return self.round_success(status="去大厅匹配")
+        if obs.phase == "MATCH_POPUP":
+            self.unknown_streak = 0
+            return self.round_success(status="去匹配准备")
+        if obs.phase == "CHAR_SELECT":
+            self.unknown_streak = 0
+            return self.round_success(status="去选择代理人")
+        if obs.phase in ("CLUE_BUY", "CLUE_WAIT", "CLUE_CONFIRM_MODAL"):
+            self.unknown_streak = 0
+            return self.round_success(status="去线索购买")
+        if obs.phase == "CLUE_AUCTION":
+            self.unknown_streak = 0
+            return self.round_success(status="去线索抢拍")
+        if obs.phase == "FINAL_BID":
+            self.unknown_streak = 0
+            return self.round_success(status="去终局出价")
+        if obs.phase in ("SETTLEMENT", "REWARD_SELECT"):
+            self.unknown_streak = 0
+            return self.round_success(status="去结算归档")
+        if obs.phase == "ACTIVITY_HUB":
+            self.unknown_streak = 0
+            return self.round_success(status="去进入大厅")
+
+        self.unknown_streak += 1
+        if self.config.auto_enter_from_world and self.unknown_streak >= 3:
+            self.unknown_streak = 0
+            self._log_sync("当前不在拍卖界面，转入自动导航（大世界 F2 -> 贝果计划 -> 拍卖大亨）", force=True)
+            return self.round_success(status="去进入大厅")
+
+        self._log_sync("检测当前画面中，等待过渡动画结束")
+        return self.round_wait(status="等待画面识别", wait=1.0)
+
+    # ------------------------------------------------------------------
+    # 节点 2：进入拍卖大厅（F2 -> 贝果计划 -> 拍卖大亨）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去进入大厅")
+    @operation_node(name="进入拍卖大厅", node_max_retry_times=40)
+    def enter_auction_lobby(self) -> OperationRoundResult:
+        obs = self._observe_frame()
+        if obs.phase == "LOBBY":
+            self.nav_non_world_streak = 0
+            self._log_sync("已进入拍卖大亨大厅", force=True)
+            return self.round_success(status="已到达大厅", wait=0.6)
+        if obs.phase in (
+            "MATCH_POPUP",
+            "CHAR_SELECT",
+            "CLUE_BUY",
+            "CLUE_AUCTION",
+            "CLUE_WAIT",
+            "FINAL_BID",
+            "SETTLEMENT",
+            "REWARD_SELECT",
+        ):
+            self.nav_non_world_streak = 0
+            return self.round_success(status="回到检测")
+
+        if obs.phase == "ACTIVITY_HUB":
+            self.nav_non_world_streak = 0
+            if self._click_ocr_or_area(
+                ("前往参与", "开始游戏", "进入活动", "立即参与", "前往"),
+                reuse_ocr_map=self._last_ocr_map,
+            ):
+                self._log_sync("活动页：点击「前往/进入」进入拍卖大亨", force=True)
+                return self.round_wait(status="正在进入拍卖大亨", wait=1.5)
+            if self._click_ocr_or_area(
+                ("拍卖大亨", "迷宫诡域"),
+                reuse_ocr_map=self._last_ocr_map,
+            ):
+                self._log_sync("活动页：点击「拍卖大亨」入口", force=True)
+                return self.round_wait(status="打开拍卖大亨页签", wait=1.3)
+            if self._click_ocr_or_area(
+                ("贝果计划",),
+                reuse_ocr_map=self._last_ocr_map,
+            ):
+                self._log_sync("活动页：点击「贝果计划」页签", force=True)
+                return self.round_wait(status="打开贝果计划", wait=1.3)
+            return self.round_wait(status="等待活动页面加载", wait=1.2)
+
+        current_screen = self.check_and_update_current_screen()
+        if current_screen in ("大世界-普通", "大世界-勘域"):
+            self.nav_non_world_streak = 0
+            self._log_sync(f"检测到当前位于 {current_screen}，按 F2 打开活动（贝果计划）", force=True)
+            smart_tap_key(
+                self.ctx,
+                "f2",
+                prefer_bg_virtual=self.config.enable_bg_virtual_click,
+            )
+            return self.round_wait(status="已按F2等待活动界面", wait=1.8)
+
+        self.nav_non_world_streak += 1
+        if self.nav_non_world_streak >= 2:
+            self.nav_non_world_streak = 0
+            self._log_sync("当前处于其他菜单界面，先返回大世界再按 F2 进入贝果计划", force=True)
+            op = BackToNormalWorld(self.ctx, timeout_seconds=20)
+            op.execute()
+            return self.round_wait(status="已尝试返回大世界", wait=1.0)
+
+        return self.round_wait(status="确认当前界面中", wait=1.2)
+
+    # ------------------------------------------------------------------
+    # 节点 3：大厅选场匹配
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去大厅匹配")
+    @node_from(from_name="进入拍卖大厅", status="已到达大厅")
+    @node_from(from_name="等待匹配准备", status="退回大厅重排")
+    @operation_node(name="大厅选场匹配", node_max_retry_times=40)
+    def lobby_select_and_match(self) -> OperationRoundResult:
+        if self._check_target_reached():
+            return self.round_success(status="达到目标局数")
+
+        obs = self._observe_frame()
+        if obs.phase == "MATCH_POPUP":
+            return self.round_success(status="进入匹配等待")
+        if obs.phase != "LOBBY":
+            return self.round_success(status="回到检测")
+
+        self._reset_match_state()
+        inst = plan_next_instruction(
+            obs=obs,
+            strategy=self.config.strategy,
+            arena_key=self.config.effective_arena,
+            base_cap=self.config.base_bid_cap,
+            preferred_agent=self.config.preferred_agent,
+            enable_asset_guard=self.config.enable_asset_guard,
+            enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+            match_wait_seconds=0.0,
+        )
+        if inst.command == CommandType.FAIL_STOP:
+            self._log_sync(inst.reason, force=True)
+            return self.round_fail(status=inst.reason)
+
+        arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, "新贵场")
+        self._log_sync(f"大厅就绪：选中{arena_cn}并点击匹配（已完成 {self.completed_matches} 局）", force=True)
+
+        self._click_ocr_or_area((arena_cn,), fallback_area=inst.target_area, reuse_ocr_map=self._last_ocr_map)
+        time.sleep(0.35)
+        clicked = self._click_ocr_or_area(("匹配",), fallback_area="大厅-匹配按钮")
+        if clicked:
+            self.match_click_ts = time.monotonic()
+            return self.round_success(status="进入匹配等待", wait=1.2)
+        return self.round_retry(status="未成功点击匹配按钮", wait=1.0)
+
+    # ------------------------------------------------------------------
+    # 节点 4：等待匹配准备（点击「准备」；若他人退出自动重排）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去匹配准备")
+    @node_from(from_name="大厅选场匹配", status="进入匹配等待")
+    @operation_node(name="等待匹配准备", node_max_retry_times=180)
+    def wait_match_and_ready(self) -> OperationRoundResult:
+        obs = self._observe_frame()
+
+        if obs.phase in ("CHAR_SELECT", "CLUE_BUY", "CLUE_AUCTION", "CLUE_WAIT", "FINAL_BID"):
+            self._log_sync("全员准备完毕，已进入对局", force=True)
+            return self.round_success(status="已进入对局")
+
+        if obs.phase == "MATCH_POPUP":
+            self.saw_match_popup = True
+            wait_sec = (
+                time.monotonic() - self.match_click_ts if self.match_click_ts > 0 else 5.0
+            )
+            inst = plan_next_instruction(
+                obs=obs,
+                strategy=self.config.strategy,
+                arena_key=self.config.effective_arena,
+                base_cap=self.config.base_bid_cap,
+                preferred_agent=self.config.preferred_agent,
+                enable_asset_guard=self.config.enable_asset_guard,
+                enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+                match_wait_seconds=wait_sec,
+                match_ready_clicked=self.match_ready_clicked,
+            )
+            if inst.command == CommandType.WAIT:
+                self._log_sync(inst.reason)
+                return self.round_wait(status="已准备，等待其余玩家", wait=inst.wait_seconds)
+
+            if inst.command == CommandType.RESPOND_MATCH_POPUP:
+                self._log_sync(inst.reason, force=True)
+                kws = ("准备", "确认") if inst.target_text == "准备" else ("拒绝",)
+                ok = self._click_ocr_or_area(
+                    kws,
+                    fallback_area=inst.target_area,
+                    reuse_ocr_map=self._last_ocr_map,
+                )
+                if ok:
+                    if inst.target_text == "准备":
+                        self.match_ready_clicked = True
+                    else:
+                        self.match_click_ts = 0.0
+                        self.match_ready_clicked = False
+                return self.round_wait(status=f"已点击{inst.target_text}", wait=inst.wait_seconds)
+
+        if obs.phase == "LOBBY":
+            joined = " ".join(self._last_ocr_map.keys())
+            if "取消匹配" in joined or "匹配中" in joined:
+                elapsed = int(time.monotonic() - self.match_click_ts) if self.match_click_ts > 0 else 0
+                self._log_sync(f"队列匹配中（已等待 {elapsed}s）")
+                return self.round_wait(status="匹配队列等待中", wait=1.2)
+            if (
+                self.saw_match_popup
+                or self.match_ready_clicked
+                or (self.match_click_ts > 0 and time.monotonic() - self.match_click_ts >= 3.5)
+            ):
+                self._log_sync("检测到他人取消或退出匹配，返回大厅重新点击匹配", force=True)
+                self.saw_match_popup = False
+                self.match_ready_clicked = False
+                self.match_click_ts = 0.0
+                return self.round_success(status="退回大厅重排", wait=0.8)
+            return self.round_wait(status="等待进入匹配队列", wait=1.0)
+
+        self._log_sync("等待匹配弹窗响应中")
+        return self.round_wait(status="等待匹配状态同步", wait=1.0)
+
+    # ------------------------------------------------------------------
+    # 节点 5：选择代理人（支持叶瞬光等全部 12 位正式代理人）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去选择代理人")
+    @operation_node(name="选择代理人", node_max_retry_times=30)
+    def select_agent(self) -> OperationRoundResult:
+        obs = self._observe_frame()
+        if obs.phase != "CHAR_SELECT":
+            return self.round_success(status="回到检测")
+
+        inst = plan_next_instruction(
+            obs=obs,
+            strategy=self.config.strategy,
+            arena_key=self.config.effective_arena,
+            base_cap=self.config.base_bid_cap,
+            preferred_agent=self.config.preferred_agent,
+            enable_asset_guard=self.config.enable_asset_guard,
+            enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+            match_wait_seconds=5.0,
+        )
+        self._log_sync(inst.reason, force=True)
+        if inst.target_text:
+            if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map):
+                time.sleep(0.35)
+        self._click_ocr_or_area(("确定", "确认"), fallback_area="选人-确定按钮")
+        return self.round_wait(status="已确认代理人", wait=1.5)
+
+    # ------------------------------------------------------------------
+    # 节点 6：线索购买决策（预测器 EVSI 决定买哪张卡或点「继续」跳过）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去线索购买")
+    @node_from(from_name="线索抢拍决策", status="进入下轮线索购买")
+    @operation_node(name="线索购买决策", node_max_retry_times=240)
+    def clue_buy_decision(self) -> OperationRoundResult:
+        # 低耗帧差门控：若刚完成本轮操作且画面无变化，最多连续跳过 3 帧 OCR
+        if (
+            self._idle_skip_streak < 3
+            and (time.monotonic() - self.last_clue_skip_ts < 10.0)
+            and not self._frame_gate.has_changed(self.last_screenshot)
+        ):
+            self._idle_skip_streak += 1
+            return self.round_wait(status="线索阶段静默等待", wait=0.9)
+        self._idle_skip_streak = 0
+
+        want_decision = (
+            self.config.strategy == "predictor_smart_play"
+            and self.config.enable_predictor_bridge
+            and self.config.enable_clue_buy_ai
+        )
+        obs = self._observe_frame(request_decision=want_decision)
+
+        if obs.phase == "CLUE_AUCTION":
+            self._log_sync(f"进入第{obs.round_num or '?'}回合线索拍卖/抢拍阶段", force=True)
+            return self.round_success(status="进入线索抢拍")
+        if obs.phase == "FINAL_BID":
+            self._log_sync(f"线索阶段结束，进入最终拍卖（公共最低价 ref_min={self.match_ref_min:,}）", force=True)
+            return self.round_success(status="进入终局")
+        if obs.phase in ("SETTLEMENT", "REWARD_SELECT", "LOBBY", "MATCH_POPUP"):
+            return self.round_success(status="回到检测")
+
+        already_bought = obs.bought_clue_this_round or (
+            obs.round_num > 0 and obs.round_num in self.clue_bought_rounds
+        )
+        already_skipped = (
+            (obs.round_num > 0 and obs.round_num in self.clue_skipped_rounds)
+            or (time.monotonic() - self.last_clue_skip_ts < 2.8)
+        )
+        inst = plan_next_instruction(
+            obs=obs,
+            strategy=self.config.strategy,
+            arena_key=self.config.effective_arena,
+            base_cap=self.config.base_bid_cap,
+            preferred_agent=self.config.preferred_agent,
+            enable_asset_guard=self.config.enable_asset_guard,
+            enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+            match_wait_seconds=5.0,
+            clue_already_skipped=already_skipped,
+            enable_clue_buy_ai=self.config.enable_clue_buy_ai,
+            clue_already_bought=already_bought,
+        )
+
+        if inst.command == CommandType.BUY_CLUE_SLOT:
+            self._log_sync(inst.reason, force=True)
+            ok = self._click_area_smart(inst.target_area)
+            if ok and obs.round_num > 0:
+                self.clue_bought_rounds.add(obs.round_num)
+            return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
+
+        if inst.command == CommandType.CONFIRM_CLUE_SKIP:
+            self._log_sync(inst.reason, force=True)
+            self._click_ocr_or_area(("确认", "确定"), reuse_ocr_map=self._last_ocr_map)
+            if obs.round_num > 0:
+                self.clue_skipped_rounds.add(obs.round_num)
+            self.last_clue_skip_ts = time.monotonic()
+            return self.round_wait(status="已确认放弃线索", wait=1.2)
+
+        if inst.command == CommandType.SKIP_CLUE_STAGE:
+            self._log_sync(
+                f"{inst.reason} | 当前公共最低价 ref_min={obs.ref_min:,}",
+                force=True,
+            )
+            ok = self._click_ocr_or_area(
+                ("继续",),
+                fallback_area=inst.target_area,
+                reuse_ocr_map=self._last_ocr_map,
+            )
+            if ok:
+                if obs.round_num > 0:
+                    self.clue_skipped_rounds.add(obs.round_num)
+                self.last_clue_skip_ts = time.monotonic()
+            return self.round_wait(status=f"第{obs.round_num or '?'}回合已点击继续", wait=1.1)
+
+        self._log_sync(f"{inst.reason} | ref_min={obs.ref_min:,}")
+        return self.round_wait(status="线索阶段静默等待", wait=1.1)
+
+    # ------------------------------------------------------------------
+    # 节点 7：线索抢拍决策（线索拍卖/抢拍阶段：按预测器安全上限理性抢拍）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去线索抢拍")
+    @node_from(from_name="线索购买决策", status="进入线索抢拍")
+    @operation_node(name="线索抢拍决策", node_max_retry_times=180)
+    def clue_auction_decision(self) -> OperationRoundResult:
+        want_decision = (
+            self.config.strategy == "predictor_smart_play"
+            and self.config.enable_predictor_bridge
+            and self.config.enable_clue_auction_ai
+        )
+        obs = self._observe_frame(request_decision=want_decision)
+
+        if obs.phase in ("CLUE_BUY", "CLUE_WAIT", "CLUE_CONFIRM_MODAL"):
+            return self.round_success(status="进入下轮线索购买")
+        if obs.phase == "FINAL_BID":
+            return self.round_success(status="进入终局")
+        if obs.phase in ("SETTLEMENT", "REWARD_SELECT", "LOBBY", "MATCH_POPUP"):
+            return self.round_success(status="回到检测")
+        if obs.phase != "CLUE_AUCTION":
+            return self.round_wait(status="等待抢拍画面同步", wait=0.9)
+
+        cooldown_rem = max(
+            0.0,
+            self.auction_cooldown_sec - (time.monotonic() - self.last_auction_bid_ts),
+        )
+        inst = plan_next_instruction(
+            obs=obs,
+            strategy=self.config.strategy,
+            arena_key=self.config.effective_arena,
+            base_cap=self.config.base_bid_cap,
+            preferred_agent=self.config.preferred_agent,
+            enable_asset_guard=self.config.enable_asset_guard,
+            enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+            match_wait_seconds=5.0,
+            bid_cooldown_remaining=cooldown_rem,
+            enable_clue_auction_ai=self.config.enable_clue_auction_ai,
+        )
+
+        if inst.command == CommandType.BID_CLUE_AUCTION:
+            self._log_sync(inst.reason, force=True)
+            ok = self._click_area_smart(inst.target_area)
+            if ok:
+                self.last_auction_bid_ts = time.monotonic()
+                self.auction_cooldown_sec = inst.cooldown_seconds
+            return self.round_wait(status=f"已竞价卡位#{inst.slot}", wait=inst.wait_seconds)
+
+        self._log_sync(inst.reason)
+        return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
+
+    # ------------------------------------------------------------------
+    # 节点 8：终局跟拍决策（预测器动态上限 + 公共最低价 ref_min 保底）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去终局出价")
+    @node_from(from_name="线索购买决策", status="进入终局")
+    @node_from(from_name="线索抢拍决策", status="进入终局")
+    @operation_node(name="终局跟拍决策", node_max_retry_times=240)
+    def final_bid_decision(self) -> OperationRoundResult:
+        want_decision = (
+            self.config.strategy == "predictor_smart_play"
+            and self.config.enable_predictor_bridge
+        )
+        obs = self._observe_frame(request_decision=want_decision)
+
+        if obs.phase in ("SETTLEMENT", "REWARD_SELECT"):
+            return self.round_success(status="进入结算")
+        if obs.phase in ("LOBBY", "MATCH_POPUP", "CLUE_BUY", "CLUE_AUCTION", "CLUE_WAIT"):
+            return self.round_success(status="回到检测")
+        if obs.phase != "FINAL_BID":
+            self._log_sync("终局画面过渡中，静默等待")
+            return self.round_wait(status="等待终局画面", wait=1.0)
+
+        cooldown_rem = max(
+            0.0,
+            self.bid_cooldown_sec - (time.monotonic() - self.last_bid_submit_ts),
+        )
+        inst: ActionInstruction = plan_next_instruction(
+            obs=obs,
+            strategy=self.config.strategy,
+            arena_key=self.config.effective_arena,
+            base_cap=self.config.base_bid_cap,
+            preferred_agent=self.config.preferred_agent,
+            enable_asset_guard=self.config.enable_asset_guard,
+            enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+            match_wait_seconds=5.0,
+            bid_cooldown_remaining=cooldown_rem,
+            max_final_bid_cap=self.config.max_final_bid_cap,
+        )
+
+        if inst.command == CommandType.SUBMIT_MIN_BID:
+            self._log_sync(inst.reason, force=True)
+            self._click_ocr_or_area(("最低出价",), fallback_area="终局-最低出价按钮", reuse_ocr_map=self._last_ocr_map)
+            time.sleep(0.25)
+            self._click_ocr_or_area(("确认出价",), fallback_area="终局-确认出价按钮")
+            self.last_bid_submit_ts = time.monotonic()
+            self.bid_cooldown_sec = inst.cooldown_seconds
+            return self.round_wait(status="已提交最低出价", wait=inst.wait_seconds)
+
+        self._log_sync(inst.reason)
+        return self.round_wait(status="终局观望等待结算", wait=inst.wait_seconds)
+
+    # ------------------------------------------------------------------
+    # 节点 9：结算归档返回（回传真值 + 12×10 复盘截屏给预测器闭环进化）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="去结算归档")
+    @node_from(from_name="终局跟拍决策", status="进入结算")
+    @operation_node(name="结算归档返回", node_max_retry_times=40)
+    def settlement_and_return(self) -> OperationRoundResult:
+        obs = self._observe_frame()
+        if obs.phase == "LOBBY":
+            if self._check_target_reached():
+                return self.round_success(status="达到目标局数")
+            return self.round_success(status="回到检测")
+
+        if obs.phase not in ("SETTLEMENT", "REWARD_SELECT"):
+            if self._check_target_reached():
+                return self.round_success(status="达到目标局数")
+            return self.round_wait(status="等待结算返回大厅", wait=1.2)
+
+        if obs.phase == "SETTLEMENT" and not self.settlement_recorded_for_match:
+            st = obs.settlement
+            self.settlement_recorded_for_match = True
+            self.completed_matches += 1
+            if st is not None:
+                self._log_sync(
+                    f"第 {self.completed_matches} 局结算 | 获拍={st.won} | "
+                    f"焉知非福分红={st.dividend_triggered} | 真值={st.actual_value:,} | "
+                    f"净盈亏={st.net_delta:+,}",
+                    force=True,
+                )
+                if self.stats_writer is not None:
+                    self.stats_writer(
+                        self.config.strategy,
+                        self.config.effective_arena,
+                        st.won,
+                        st.dividend_triggered,
+                        st.net_delta,
+                    )
+                if self.config.enable_predictor_bridge and st.actual_value > 0:
+                    self._bridge.push_async(
+                        {
+                            "source": "onedragon_auction_afk",
+                            "phase": "SETTLEMENT",
+                            "round_num": 4,
+                            "arena": self.config.effective_arena,
+                            "agent_id": self._effective_agent_id(),
+                            "settlement_value": st.actual_value,
+                            "winner_cost": st.winner_cost if st.winner_cost > 0 else None,
+                            "my_net_delta": st.net_delta,
+                            "my_won": st.won,
+                            "dividend_triggered": st.dividend_triggered,
+                        },
+                        screen_rgb=self.last_screenshot,
+                        force=True,
+                    )
+
+        self._click_ocr_or_area(
+            ("下一步", "返回大厅", "确认"),
+            fallback_area="结算-下一步按钮",
+            reuse_ocr_map=self._last_ocr_map,
+        )
+        return self.round_wait(status="点击下一步返回大厅", wait=1.5)
+
+    # ------------------------------------------------------------------
+    # 节点 10：任务完成（触发运行完成通知）
+    # ------------------------------------------------------------------
+    @node_from(from_name="检测当前画面", status="达到目标局数")
+    @node_from(from_name="大厅选场匹配", status="达到目标局数")
+    @node_from(from_name="结算归档返回", status="达到目标局数")
+    @node_notify(when=NotifyTiming.CURRENT_DONE)
+    @operation_node(name="任务完成")
+    def finish_all(self) -> OperationRoundResult:
+        self._log_sync(f"已完成目标 {self.completed_matches} 局任务，自动结束", force=True)
+        return self.round_success(status=f"已完成 {self.completed_matches} 局")

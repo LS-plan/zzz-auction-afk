@@ -1,0 +1,873 @@
+"""拍卖大亨挂机助手：纯函数感知解析、预测器联动决策与结构化操作指令生成器。
+
+核心特性：
+1. 支持游戏内 K / M / 万 金额缩写解析（如 325.83K、3.1M、20万）。
+2. 顶部公共「参考估值」区间 ref_min ~ ref_max 精确解析。
+3. 严格区分所有环节：
+   大厅 / 匹配准备 / 选人 / 线索购买 / 线索二次确认 / 线索拍卖(抢拍) / 线索公示等待 / 终局出价 / 结算 / 选物 / 活动入口。
+4. 支持「预测器智能联动（新贵场·叶瞬光全自动闭环）」：一条龙提供高可信 OCR 采信数据，
+   由本地 zzz-auction-predictor 输出 EVSI 买线索、抢拍上限与终局动态出价决策；预测器离线时自动平滑降级为保底策略。
+5. 终局出价结合右侧按钮「已领先 / 请提高出价 / 确认出价」精确识别是否领先，杜绝草稿价误判。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+from .const import ARENA_BID_STEPS, ARENA_ENTRY_FEES, ARENA_MIN_START_BIDS
+
+
+class CommandType(str, Enum):
+    """状态机发往控制器的原子/组合操作指令枚举。"""
+
+    WAIT = "wait"
+    SELECT_ARENA_AND_MATCH = "select_arena_and_match"
+    RESPOND_MATCH_POPUP = "respond_match_popup"
+    CONFIRM_AGENT = "confirm_agent"
+    BUY_CLUE_SLOT = "buy_clue_slot"
+    SKIP_CLUE_STAGE = "skip_clue_stage"
+    CONFIRM_CLUE_SKIP = "confirm_clue_skip"
+    BID_CLUE_AUCTION = "bid_clue_auction"
+    SUBMIT_MIN_BID = "submit_min_bid"
+    HOLD_OR_EAT_DIVIDEND = "hold_or_eat_dividend"
+    CONFIRM_SETTLEMENT_NEXT = "confirm_settlement_next"
+    FAIL_STOP = "fail_stop"
+
+
+@dataclass(frozen=True)
+class ShopClueCard:
+    """一条龙从右侧面板高可信 OCR 提取的候选线索卡（购买/抢拍通用）。"""
+
+    slot: int
+    text: str
+    cost: int
+    is_leading: bool = False
+    disabled: bool = False
+
+    def to_bridge_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "text": self.text,
+            "cost": self.cost,
+            "is_leading": self.is_leading,
+            "disabled": self.disabled,
+        }
+
+
+@dataclass(frozen=True)
+class FinalBidSnapshot:
+    """终局出价阶段从右侧面板 OCR 提取的报价快照。"""
+
+    highest_bid: int
+    my_bid: int
+    is_leading: bool
+    bid_chances_left: int | None
+
+
+@dataclass(frozen=True)
+class SettlementSnapshot:
+    """结算画面提取的胜负、25% 败方分红与盈亏快照。"""
+
+    won: bool
+    dividend_triggered: bool
+    actual_value: int
+    winner_cost: int
+    net_delta: int
+
+
+@dataclass(frozen=True)
+class BoardQuickStats:
+    """轻量 12×10 盘面 HSV 快扫统计（耗时 < 3ms，用于辅助判断是否白嫖出大货）。"""
+
+    red_cells: int = 0
+    gold_cells: int = 0
+    purple_cells: int = 0
+    revealed_cells: int = 0
+
+
+@dataclass(frozen=True)
+class FrameObservation:
+    """单帧统一感知结果（由视觉/OCR层产出，传给纯函数策略引擎）。"""
+
+    phase: str
+    round_num: int = 0
+    lobby_coins: int | None = None
+    ref_min: int = 0
+    ref_max: int = 0
+    final_bid: FinalBidSnapshot | None = None
+    settlement: SettlementSnapshot | None = None
+    board_stats: BoardQuickStats = BoardQuickStats()
+    player1_ready: bool = False
+    continue_btn_enabled: bool = True
+    shop_clues: tuple[ShopClueCard, ...] = ()
+    bought_clue_this_round: bool = False
+    skill_triggered: bool = False
+    predictor_decision: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ActionInstruction:
+    """策略层输出给执行层的明确指令。"""
+
+    command: CommandType
+    reason: str
+    wait_seconds: float = 1.0
+    cooldown_seconds: float = 0.0
+    target_text: str = ""
+    target_area: str = ""
+    dynamic_bid_cap: int = 0
+    slot: int = 0
+
+
+ARENA_DISPLAY_NAMES: dict[str, str] = {
+    "public": "大众场",
+    "upstart": "新贵场",
+    "tycoon": "富豪场",
+}
+
+ARENA_AREA_MAP: dict[str, str] = {
+    "public": "大厅-大众场卡片",
+    "upstart": "大厅-新贵场卡片",
+    "tycoon": "大厅-富豪场卡片",
+}
+
+# 全部 12 位正式代理人选人 OCR 匹配关键词
+AGENT_OCR_NAMES: dict[str, str] = {
+    "yeshunguang": "叶瞬光",
+    "nicole": "妮可",
+    "miyabi": "雅",
+    "wanzhou": "挽昼",
+    "remiel": "蕾米埃尔",
+    "lumiere": "露米埃尔",
+    "vivian": "薇薇安",
+    "kafka": "卡芙卡",
+    "nangongyu": "南宫羽",
+    "peloyis": "佩洛伊斯",
+    "ellen": "艾莲",
+    "severian": "赛维里安",
+    "fiona": "菲欧妮",
+}
+
+# 1080p 线索卡位垂直区间（与 vision_scanner.ROI_CLUE_SLOT_BANDS_1080 一致）
+_SLOT_Y_BANDS_1080: tuple[tuple[int, int, int], ...] = (
+    (1, 225, 458),
+    (2, 458, 682),
+    (3, 682, 908),
+)
+
+
+def parse_currency_value(raw_text: str) -> int | None:
+    """解析游戏内各类金额写法，支持千分位逗号以及 K / M / 万 缩写。"""
+    cleaned = raw_text.strip().replace(",", "").replace(" ", "")
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*([kKmM万])?", cleaned)
+    if not m:
+        return None
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    unit = (m.group(2) or "").upper()
+    if unit == "K":
+        num *= 1_000.0
+    elif unit == "M":
+        num *= 1_000_000.0
+    elif unit == "万":
+        num *= 10_000.0
+    return int(round(num))
+
+
+def parse_ref_range_from_header(header_texts: list[str]) -> tuple[int, int]:
+    """从棋盘正上方「参考估值 L ~ U」区域提取 (ref_min, ref_max)。"""
+    joined = " ".join(header_texts)
+    m_range = re.search(
+        r"(\d[\d,\.]*\s*[kKmM万]?)\s*[~\-～]\s*(\d[\d,\.]*\s*[kKmM万]?)",
+        joined,
+    )
+    if m_range:
+        v1 = parse_currency_value(m_range.group(1))
+        v2 = parse_currency_value(m_range.group(2))
+        if v1 is not None and v2 is not None:
+            return min(v1, v2), max(v1, v2)
+
+    candidates: list[int] = []
+    for token in re.findall(r"\d[\d,\.]*\s*[kKmM万]?", joined):
+        val = parse_currency_value(token)
+        if val is not None and val >= 300:
+            candidates.append(val)
+    if len(candidates) >= 2:
+        return min(candidates), max(candidates)
+    if len(candidates) == 1:
+        return candidates[0], 0
+    return 0, 0
+
+
+def parse_ref_min_from_header(header_texts: list[str]) -> int:
+    """从棋盘正上方「参考估值 L ~ U」区域提取绝对准确的最低下限 ref_min。"""
+    return parse_ref_range_from_header(header_texts)[0]
+
+
+def parse_shop_clue_cards_from_ocr(
+    ocr_map: dict[str, Any],
+    img_w: int = 1920,
+    img_h: int = 1080,
+    leading_slots: set[int] | tuple[int, ...] = (),
+) -> tuple[ShopClueCard, ...]:
+    """直接复用 OneDragon 整帧 OCR 结果，零额外 OCR 耗时提取右侧 1~3 张候选线索卡。"""
+    if not ocr_map or img_w <= 0 or img_h <= 0:
+        return ()
+    sx, sy = 1920.0 / float(img_w), 1080.0 / float(img_h)
+    lead_set = set(leading_slots)
+
+    # 收集右侧面板文本盒 (x1080, y1080, text)
+    boxes: list[tuple[float, float, str]] = []
+    for text, mrl in ocr_map.items():
+        clean = str(text).strip()
+        if not clean:
+            continue
+        results = getattr(mrl, "results", None)
+        if not results:
+            max_r = getattr(mrl, "max", None)
+            results = [max_r] if max_r is not None else []
+        for res in results:
+            c = getattr(res, "center", None)
+            if c is None:
+                continue
+            cx, cy = float(c.x) * sx, float(c.y) * sy
+            if cx >= 1320.0 and 220.0 <= cy <= 915.0:
+                boxes.append((cx, cy, clean))
+
+    if not boxes:
+        return ()
+
+    cards: list[ShopClueCard] = []
+    skip_tokens = {"BUY", "BID", "购买", "竞价", "CLUE", "已有线索", "继续"}
+    disabled_tokens = ("已达上限", "已购买", "售罄")
+
+    for slot, y0, y1 in _SLOT_Y_BANDS_1080:
+        band = sorted(
+            [(cx, cy, txt) for cx, cy, txt in boxes if y0 <= cy < y1],
+            key=lambda t: (t[1], t[0]),
+        )
+        if not band:
+            continue
+        desc_parts: list[str] = []
+        cost_val: int | None = None
+        is_disabled = False
+        mid_y = y0 + (y1 - y0) * 0.56
+        for cx, cy, txt in band:
+            if any(dt in txt for dt in disabled_tokens):
+                is_disabled = True
+                continue
+            if txt in skip_tokens or re.fullmatch(r"[+★☆\*]+", txt):
+                continue
+            if re.fullmatch(r"[1-4]P", txt, re.IGNORECASE):
+                continue
+            # 价格区域位于卡片下半部
+            num_cand = re.sub(r"^[^0-9]+", "", txt)
+            if cy >= mid_y and re.fullmatch(r"[\d,\.\s]+[kKmM万]?", num_cand):
+                parsed = parse_currency_value(num_cand)
+                if parsed is not None and 100 <= parsed <= 2_000_000:
+                    # 抢拍阶段同一卡位可能同时显示「当前最高价 2,800」和「下一口竞价 4,200」
+                    # 取较大值作为当前点击「竞价」需支付的实时价格
+                    if cost_val is None or parsed > cost_val:
+                        cost_val = parsed
+                    continue
+            desc_parts.append(txt)
+
+        desc = "".join(desc_parts).strip()
+        if len(desc) >= 4:
+            cards.append(
+                ShopClueCard(
+                    slot=slot,
+                    text=desc,
+                    cost=cost_val if cost_val is not None else 1_000,
+                    is_leading=(slot in lead_set),
+                    disabled=is_disabled,
+                )
+            )
+    return tuple(cards)
+
+
+def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
+    """根据整帧 OCR 文本精确判断当前界面阶段与回合数。
+
+    返回阶段枚举：
+    - CLUE_CONFIRM_MODAL: 放弃线索二次确认弹窗
+    - REWARD_SELECT: 选物放入研究站仓库
+    - SETTLEMENT: 结算画面
+    - MATCH_POPUP: 匹配成功等待全员准备弹窗
+    - CHAR_SELECT: 角色选择界面
+    - FINAL_BID: 最终拍卖出价阶段
+    - CLUE_BUY: 个人「线索购买」阶段
+    - CLUE_AUCTION: 「线索拍卖 / 抢拍阶段」
+    - CLUE_WAIT: 公共线索/线索公示/动画等非交互等待态
+    - LOBBY: 拍卖大亨选场大厅
+    - ACTIVITY_HUB: F2 活动/贝果计划入口页面
+    - UNKNOWN: 过渡/加载/其他页面
+    """
+    joined = " ".join(ocr_texts)
+    round_num = 0
+    m_rd = re.search(r"第\s*([1-4])\s*(?:/4)?\s*回合", joined)
+    if m_rd:
+        round_num = int(m_rd.group(1))
+
+    # 1. 放弃线索二次确认弹窗
+    if (
+        "取消" in joined
+        and any(k in joined for k in ("确认", "确定"))
+        and any(k in joined for k in ("未购买", "放弃", "跳过", "线索", "继续"))
+        and "匹配成功" not in joined
+    ):
+        return "CLUE_CONFIRM_MODAL", round_num
+
+    # 2. 战利品选物与结算
+    if any(k in joined for k in ("选择物品", "放入研究站仓库", "前往仓库")):
+        return "REWARD_SELECT", round_num
+    if any(
+        k in joined
+        for k in ("满载而归", "失之交臂", "焉知非福", "BID WON", "BID LOST", "盲盒价值")
+    ):
+        return "SETTLEMENT", round_num
+
+    # 3. 匹配成功弹窗
+    if (
+        "匹配成功" in joined
+        or "全员准备后将进入" in joined
+        or ("拒绝" in joined and any(k in joined for k in ("准备", "确认")))
+    ):
+        return "MATCH_POPUP", round_num
+
+    # 4. 选人弹窗
+    if "角色选择" in joined:
+        return "CHAR_SELECT", round_num
+
+    # 5. 终局出价阶段
+    if any(k in joined for k in ("最终拍卖", "出价阶段", "我的出价", "最低出价", "请提高出价")):
+        return "FINAL_BID", 4
+
+    # 6. 线索购买 vs 线索拍卖(抢拍) vs 公共线索/等待
+    if "线索购买" in joined:
+        return "CLUE_BUY", round_num
+    if any(k in joined for k in ("线索拍卖", "抢拍阶段")):
+        return "CLUE_AUCTION", round_num
+    if any(
+        k in joined
+        for k in ("线索公示", "公共线索", "线索展示", "本轮已购", "已有线索", "提前竞拍", "参考估值")
+    ):
+        return "CLUE_WAIT", round_num
+
+    # 7. 拍卖大亨选场大厅
+    if any(k in joined for k in ("大众场", "新贵场", "富豪场")) and any(
+        k in joined for k in ("匹配", "推荐本金", "入场费", "累计净收益", "胜率")
+    ):
+        return "LOBBY", 0
+
+    # 8. F2 活动 / 贝果计划入口页面
+    if any(k in joined for k in ("贝果计划", "迷宫诡域", "拍卖大亨", "活动总览", "限时活动")):
+        return "ACTIVITY_HUB", 0
+
+    return "UNKNOWN", round_num
+
+
+def detect_bought_clue_this_round(ocr_texts: list[str]) -> bool:
+    """判断本回合是否已购买个人线索（例如「本轮已购1/1」或「已达上限」）。"""
+    joined = " ".join(ocr_texts)
+    if re.search(r"本轮已购\s*([1-9])\s*/\s*\1", joined):
+        return True
+    if "已达上限" in joined or "已购买" in joined:
+        return True
+    return False
+
+
+def extract_lobby_coins(ocr_texts: list[str]) -> int | None:
+    """从选场大厅 OCR 文本提取当前持币余额（支持逗号与 K/M/万 缩写）。"""
+    joined = " ".join(ocr_texts)
+    m_slash = re.search(r"(\d[\d,\.]*\s*[kKmM万]?)\s*/\s*\d[\d,\.]*\s*[kKmM万]?", joined)
+    if m_slash:
+        return parse_currency_value(m_slash.group(1))
+    return None
+
+
+def parse_final_bid_snapshot(
+    right_panel_texts: list[str],
+    arena_key: str = "public",
+) -> FinalBidSnapshot:
+    """解析终局右侧出价区报价快照（结合「已领先/请提高出价/确认出价」精确判领先）。"""
+    max_sane_bid = 1_500_000 if arena_key == "public" else 50_000_000
+
+    def _is_valid_bid_amount(val: int | None) -> bool:
+        return (
+            val is not None
+            and 30_000 <= val <= max_sane_bid
+            and (val % 10_000 == 0)
+        )
+
+    my_bid = 0
+    pure_num_pat = re.compile(r"^\s*(\d[\d,\.]*\s*[kKmM万]?)\s*$")
+    for idx, item in enumerate(right_panel_texts):
+        if "我的出价" in item:
+            tail = item.split("我的出价", 1)[1].strip()
+            m_inline = re.match(r"^[:：\s]*(\d[\d,\.]*\s*[kKmM万]?)", tail)
+            if m_inline:
+                parsed = parse_currency_value(m_inline.group(1))
+                if _is_valid_bid_amount(parsed):
+                    my_bid = parsed or 0
+                    break
+            if idx + 1 < len(right_panel_texts):
+                nxt = right_panel_texts[idx + 1].strip()
+                if not nxt.startswith(("+", "-")) and pure_num_pat.match(nxt):
+                    parsed = parse_currency_value(nxt)
+                    if _is_valid_bid_amount(parsed):
+                        my_bid = parsed or 0
+                        break
+
+    joined = " ".join(right_panel_texts)
+    chances: int | None = None
+    m_ch = re.search(r"可出价次数[^\d]*(\d+)", joined)
+    if m_ch:
+        chances = int(m_ch.group(1))
+
+    # 截取「我的出价」之前作为排行榜最高价区域，避免把未提交的草稿「我的出价: 250,000」误算成排行榜最高价
+    has_draft_not_leading = ("请提高出价" in joined) or ("确认出价" in joined)
+    explicit_leading = "已领先" in joined
+
+    before_buttons = re.split(r"最低出价|确认出价|自定义出价|加价|已领先|请提高出价", joined, maxsplit=1)[0]
+    if has_draft_not_leading and "我的出价" in before_buttons:
+        leaderboard_zone = before_buttons.split("我的出价", 1)[0]
+    else:
+        leaderboard_zone = before_buttons
+
+    cleaned_no_inc = re.sub(r"[+-]\s*\d[\d,\.]*\s*[kKmM万]?", " ", leaderboard_zone)
+    valid_bids: list[int] = []
+    for token in re.findall(r"\d[\d,\.]*\s*[kKmM万]?", cleaned_no_inc):
+        val = parse_currency_value(token)
+        if _is_valid_bid_amount(val):
+            valid_bids.append(val)  # type: ignore[arg-type]
+
+    highest = max(valid_bids) if valid_bids else (my_bid if not has_draft_not_leading else 0)
+    if not has_draft_not_leading and my_bid > highest:
+        highest = my_bid
+
+    if explicit_leading:
+        is_leading = True
+    elif has_draft_not_leading:
+        is_leading = False
+    else:
+        is_leading = my_bid > 0 and my_bid >= highest
+
+    return FinalBidSnapshot(
+        highest_bid=highest,
+        my_bid=my_bid,
+        is_leading=is_leading,
+        bid_chances_left=chances,
+    )
+
+
+def compute_dynamic_bid_cap(
+    strategy: str,
+    arena_key: str,
+    base_cap: int,
+    ref_min: int,
+    board_stats: BoardQuickStats,
+    enable_ref_floor_boost: bool,
+    *,
+    predictor_decision: dict[str, Any] | None = None,
+    max_final_bid_cap: int = 0,
+    ref_max: int = 0,
+) -> tuple[int, str]:
+    """结合预测器动态决策、公共信息最低价 ref_min 与安全护栏，计算终局收手阈值。"""
+    if strategy == "pure_afk_dividend":
+        return 0, "纯挂机模式固定上限 0"
+
+    entry_fee = ARENA_ENTRY_FEES.get(arena_key, 0)
+    step = ARENA_BID_STEPS.get(arena_key, 20_000)
+
+    # 0. 预测器智能联动模式（核心闭环）
+    if strategy == "predictor_smart_play":
+        fb = (predictor_decision or {}).get("final_bid") if isinstance(predictor_decision, dict) else None
+        if isinstance(fb, dict) and int(fb.get("recommended_cap") or 0) > 0:
+            pred_cap = int(fb["recommended_cap"])
+            floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
+            raw_cap = max(pred_cap, floor_cap)
+            if ref_max > 0:
+                raw_cap = min(raw_cap, ref_max)
+            if max_final_bid_cap > 0:
+                raw_cap = min(raw_cap, max_final_bid_cap)
+            note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
+            if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
+                note += f" (触发硬封顶 {max_final_bid_cap:,})"
+            return raw_cap, note
+        # 预测器未上线/超时时的平滑降级：仅按 ref_min 绝对保底价套利
+        fallback = ref_min if (enable_ref_floor_boost and ref_min > 0) else base_cap
+        if max_final_bid_cap > 0 and fallback > 0:
+            fallback = min(fallback, max_final_bid_cap)
+        return fallback, f"预测器离线降级保底：ref_min={ref_min:,} -> 收手阈值 {fallback:,}"
+
+    # 1. 公共信息绝对最低价 ref_min：开启后收手阈值取 max(base_cap, ref_min)
+    arb_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
+
+    # 2. 仅在智能保底捡漏模式下，结合免费白嫖翻出的大红/大金格数做保守下界补强
+    quick_floor_cap = 0
+    if strategy == "smart_floor_arbitrage" and (
+        board_stats.red_cells > 0 or board_stats.gold_cells >= 4
+    ):
+        conservative_visible = (
+            board_stats.red_cells * 180_000 + board_stats.gold_cells * 55_000
+        )
+        safe_est = int(conservative_visible * 0.72) - entry_fee
+        if safe_est > step:
+            quick_floor_cap = (safe_est // step) * step
+
+    final_cap = max(base_cap, arb_cap, quick_floor_cap)
+    if arb_cap > base_cap and final_cap == arb_cap:
+        return (
+            final_cap,
+            f"max(基础 {base_cap:,}, 公共最低价 {ref_min:,}) = {final_cap:,}",
+        )
+    if quick_floor_cap > base_cap and final_cap == quick_floor_cap:
+        return (
+            final_cap,
+            f"盘面红金保守下界抬升：{base_cap:,} -> {final_cap:,} (红={board_stats.red_cells}, 金={board_stats.gold_cells})",
+        )
+    if enable_ref_floor_boost and ref_min > 0:
+        return final_cap, f"max(基础 {base_cap:,}, 公共最低价 {ref_min:,}) = {final_cap:,}"
+    return final_cap, f"采用基础收手阈值 {final_cap:,}"
+
+
+def check_nicole_asset_guard(
+    coins: int | None,
+    enable_guard: bool,
+) -> tuple[bool, str]:
+    """校验妮可压分模式下持币是否处于 320万~350万 黄金区间。"""
+    if not enable_guard or coins is None:
+        return True, "跳过或未开启资产安全阀"
+    if 3_200_000 < coins < 3_500_000:
+        return True, f"持币 {coins:,} 处于 320万~350万 黄金区间"
+    if coins >= 3_500_000:
+        return (
+            False,
+            f"持币 {coins:,} ≥ 350万，建议去商店消费约 {coins - 3_450_000:,} 后再启用妮可压分",
+        )
+    return (
+        False,
+        f"持币 {coins:,} ≤ 320万（扣10万门票后不足310万起拍线），停止匹配保护本金",
+    )
+
+
+def should_accept_match_popup(
+    strategy: str,
+    wait_seconds: float,
+    min_wait_for_low_asset: float = 3.0,
+) -> tuple[bool, str]:
+    """判断匹配成功弹窗是否点击准备。"""
+    if strategy != "nicole_pressure_310w":
+        return True, "常规/智能联动模式：点击「准备」进局"
+    if wait_seconds < min_wait_for_low_asset:
+        return (
+            False,
+            f"匹配等待 {wait_seconds:.1f}s < {min_wait_for_low_asset:.1f}s（高资产秒进池），点击「拒绝」重排",
+        )
+    return (
+        True,
+        f"匹配等待 {wait_seconds:.1f}s ≥ {min_wait_for_low_asset:.1f}s（低资产池），点击「准备」进局",
+    )
+
+
+def plan_next_instruction(
+    obs: FrameObservation,
+    strategy: str,
+    arena_key: str,
+    base_cap: int,
+    preferred_agent: str,
+    enable_asset_guard: bool,
+    enable_ref_floor_boost: bool,
+    match_wait_seconds: float,
+    bid_cooldown_remaining: float = 0.0,
+    clue_already_skipped: bool = False,
+    match_ready_clicked: bool = False,
+    *,
+    enable_clue_buy_ai: bool = True,
+    enable_clue_auction_ai: bool = True,
+    clue_already_bought: bool = False,
+    max_final_bid_cap: int = 0,
+) -> ActionInstruction:
+    """核心策略决策函数：把感知快照（含预测器决策）转化为唯一、可执行、带防重保护的操作指令。"""
+    if obs.phase == "LOBBY":
+        if strategy == "nicole_pressure_310w":
+            ok, msg = check_nicole_asset_guard(obs.lobby_coins, enable_asset_guard)
+            if not ok:
+                return ActionInstruction(command=CommandType.FAIL_STOP, reason=msg)
+        return ActionInstruction(
+            command=CommandType.SELECT_ARENA_AND_MATCH,
+            target_area=ARENA_AREA_MAP.get(arena_key, "大厅-新贵场卡片"),
+            target_text="匹配",
+            wait_seconds=1.2,
+            reason=f"大厅就绪：选中{ARENA_DISPLAY_NAMES.get(arena_key, arena_key)}并点击匹配",
+        )
+
+    if obs.phase == "MATCH_POPUP":
+        if obs.player1_ready or match_ready_clicked:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                wait_seconds=1.2,
+                reason="我方已点击「准备」，静默等待全员准备进入对局（若他人退出将自动重排）",
+            )
+        accept, reason = should_accept_match_popup(strategy, match_wait_seconds)
+        return ActionInstruction(
+            command=CommandType.RESPOND_MATCH_POPUP,
+            target_text="准备" if accept else "拒绝",
+            target_area="匹配-准备按钮" if accept else "匹配-拒绝按钮",
+            wait_seconds=1.2,
+            reason=reason,
+        )
+
+    if obs.phase == "CHAR_SELECT":
+        eff_agent = "nicole" if strategy == "nicole_pressure_310w" else preferred_agent
+        agent_cn = AGENT_OCR_NAMES.get(eff_agent, "")
+        return ActionInstruction(
+            command=CommandType.CONFIRM_AGENT,
+            target_text=agent_cn,
+            target_area="选人-确定按钮",
+            wait_seconds=1.4,
+            reason=f"选人界面：{'点选' + agent_cn + '并' if agent_cn else ''}确认进入对局",
+        )
+
+    if obs.phase == "CLUE_CONFIRM_MODAL":
+        return ActionInstruction(
+            command=CommandType.CONFIRM_CLUE_SKIP,
+            target_text="确认",
+            wait_seconds=1.2,
+            reason=f"第{obs.round_num or '?'}回合放弃线索二次确认弹窗：点击「确认」",
+        )
+
+    if obs.phase == "CLUE_BUY":
+        if obs.player1_ready or clue_already_skipped or not obs.continue_btn_enabled:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                wait_seconds=1.2,
+                reason=f"第{obs.round_num or '?'}回合已完成准备（1P绿勾/继续已灰），静默等待其他玩家",
+            )
+
+        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI 决策购买最优线索卡
+        if (
+            strategy == "predictor_smart_play"
+            and enable_clue_buy_ai
+            and not obs.bought_clue_this_round
+            and not clue_already_bought
+            and isinstance(obs.predictor_decision, dict)
+            and obs.predictor_decision.get("ready")
+        ):
+            cb = obs.predictor_decision.get("clue_buy") or {}
+            slot = int(cb.get("slot") or 0)
+            if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
+                return ActionInstruction(
+                    command=CommandType.BUY_CLUE_SLOT,
+                    slot=slot,
+                    target_text="购买",
+                    target_area=f"局内-线索卡位{slot}购买",
+                    wait_seconds=1.0,
+                    cooldown_seconds=1.5,
+                    reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
+                )
+
+        skip_note = (
+            f"第{obs.round_num or '?'}回合已购完本轮线索，点击「继续」进入下一阶段"
+            if (obs.bought_clue_this_round or clue_already_bought)
+            else f"第{obs.round_num or '?'}回合线索购买阶段：点击一次「继续」零花费放弃线索"
+        )
+        return ActionInstruction(
+            command=CommandType.SKIP_CLUE_STAGE,
+            target_text="继续",
+            target_area="局内-右下继续按钮",
+            wait_seconds=1.2,
+            cooldown_seconds=3.0,
+            reason=skip_note,
+        )
+
+    if obs.phase == "CLUE_AUCTION":
+        if (
+            strategy == "predictor_smart_play"
+            and enable_clue_auction_ai
+            and isinstance(obs.predictor_decision, dict)
+            and obs.predictor_decision.get("ready")
+        ):
+            ca = obs.predictor_decision.get("clue_auction") or {}
+            action = str(ca.get("action") or "skip")
+            slot = int(ca.get("slot") or 0)
+            if action == "hold_leading":
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    wait_seconds=1.0,
+                    reason=str(ca.get("reason") or f"线索拍卖卡位#{slot}已领先，静默等待倒计时"),
+                )
+            if action == "bid_slot" and slot in (1, 2, 3):
+                if bid_cooldown_remaining > 0:
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        wait_seconds=min(0.9, bid_cooldown_remaining),
+                        reason=f"线索抢拍防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
+                    )
+                return ActionInstruction(
+                    command=CommandType.BID_CLUE_AUCTION,
+                    slot=slot,
+                    target_text="竞价",
+                    target_area=f"局内-线索卡位{slot}购买",
+                    wait_seconds=1.0,
+                    cooldown_seconds=2.2,
+                    reason=f"第{obs.round_num or '?'}回合线索抢拍：{ca.get('reason', f'竞价卡位#{slot}')}",
+                )
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                wait_seconds=1.0,
+                reason=str(ca.get("reason") or "当前抢拍线索已超安全上限，放弃加价静默等待"),
+            )
+
+        return ActionInstruction(
+            command=CommandType.WAIT,
+            wait_seconds=1.2,
+            reason=f"第{obs.round_num or '?'}回合线索拍卖阶段：未开启抢拍AI或预测器未就绪，静默观望",
+        )
+
+    if obs.phase == "CLUE_WAIT":
+        return ActionInstruction(
+            command=CommandType.WAIT,
+            wait_seconds=1.2,
+            reason=f"第{obs.round_num or '?'}回合非购买环节（公共线索/公示中），零点击静默等待",
+        )
+
+    if obs.phase == "FINAL_BID":
+        snap = obs.final_bid or FinalBidSnapshot(0, 0, False, None)
+        dyn_cap, cap_note = compute_dynamic_bid_cap(
+            strategy=strategy,
+            arena_key=arena_key,
+            base_cap=base_cap,
+            ref_min=obs.ref_min,
+            board_stats=obs.board_stats,
+            enable_ref_floor_boost=enable_ref_floor_boost,
+            predictor_decision=obs.predictor_decision,
+            max_final_bid_cap=max_final_bid_cap,
+            ref_max=obs.ref_max,
+        )
+
+        if strategy == "pure_afk_dividend" or dyn_cap <= 0:
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=0,
+                wait_seconds=1.3,
+                reason=f"终局不出价（{cap_note}），坐等结算吃25%败方分红",
+            )
+
+        if snap.is_leading:
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=1.3,
+                reason=f"已以 {max(snap.my_bid, snap.highest_bid):,} 领先（收手阈值 {dyn_cap:,}），停止操作等待成交",
+            )
+
+        if snap.bid_chances_left is not None and snap.bid_chances_left <= 0:
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=1.5,
+                reason="本局 5 次出价机会已用完，等待结算",
+            )
+
+        if bid_cooldown_remaining > 0:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=min(1.0, bid_cooldown_remaining),
+                reason=f"刚提交过出价，防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
+            )
+
+        step = ARENA_BID_STEPS.get(arena_key, 20_000)
+        start_bid = ARENA_MIN_START_BIDS.get(arena_key, 30_000)
+        next_bid = snap.highest_bid + step if snap.highest_bid > 0 else start_bid
+        bid_expr = (
+            f"当前最高 {snap.highest_bid:,} + 最低加价 {step:,} = {next_bid:,}"
+            if snap.highest_bid > 0
+            else f"无人出价，首口起拍 {next_bid:,}"
+        )
+
+        if (
+            strategy == "nicole_pressure_310w"
+            and dyn_cap <= 3_100_000
+            and snap.highest_bid >= 3_100_000
+        ):
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=1.3,
+                reason=f"场上已有人出价 {snap.highest_bid:,}，妮可压分不追高，保本吃分红",
+            )
+
+        if next_bid <= dyn_cap:
+            return ActionInstruction(
+                command=CommandType.SUBMIT_MIN_BID,
+                target_text="最低出价",
+                target_area="终局-最低出价按钮",
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=1.2,
+                cooldown_seconds=1.8,
+                reason=f"{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），执行最低出价+确认",
+            )
+
+        return ActionInstruction(
+            command=CommandType.HOLD_OR_EAT_DIVIDEND,
+            dynamic_bid_cap=dyn_cap,
+            wait_seconds=1.3,
+            reason=f"{bid_expr} > 收手阈值 {dyn_cap:,}（{cap_note}），不再加价坐等吃25%分红",
+        )
+
+    if obs.phase in ("SETTLEMENT", "REWARD_SELECT"):
+        return ActionInstruction(
+            command=CommandType.CONFIRM_SETTLEMENT_NEXT,
+            target_text="下一步",
+            target_area="结算-下一步按钮",
+            wait_seconds=1.5,
+            reason="结算/选物完成：自动点击「下一步」归档并返回大厅",
+        )
+
+    return ActionInstruction(
+        command=CommandType.WAIT,
+        wait_seconds=1.0,
+        reason="过渡动画或加载中：静默等待画面就绪（不盲点）",
+    )
+
+
+def parse_settlement_snapshot(ocr_texts: list[str]) -> SettlementSnapshot:
+    """解析开箱结算画面信息（支持逗号与 K/M/万 缩写）。"""
+    joined = " ".join(ocr_texts)
+    dividend = "焉知非福" in joined
+
+    actual_val = 0
+    m_val = re.search(r"盲盒价值[^\d]*(\d[\d,\.]*\s*[kKmM万]?)", joined)
+    if m_val:
+        actual_val = parse_currency_value(m_val.group(1)) or 0
+
+    winner_cost = 0
+    m_cost = re.search(r"获拍者花费[^\d]*(\d[\d,\.]*\s*[kKmM万]?)", joined)
+    if m_cost:
+        winner_cost = parse_currency_value(m_cost.group(1)) or 0
+
+    net_delta = 0
+    m_net = re.search(r"([+-]\s*\d[\d,\.]*\s*[kKmM万]?)", joined)
+    if m_net:
+        net_delta = parse_currency_value(m_net.group(1)) or 0
+
+    won = (
+        any(k in joined for k in ("满载而归", "BID WON", "血本无归", "高价接盘", "拍下", "恭喜获得"))
+        or (not dividend and "BID LOST" not in joined and "失之交臂" not in joined and net_delta < 0)
+    )
+
+    return SettlementSnapshot(
+        won=won,
+        dividend_triggered=dividend,
+        actual_value=actual_val,
+        winner_cost=winner_cost,
+        net_delta=net_delta,
+    )
