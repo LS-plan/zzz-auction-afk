@@ -24,6 +24,7 @@ class CommandType(str, Enum):
     """状态机发往控制器的原子/组合操作指令枚举。"""
 
     WAIT = "wait"
+    OPEN_AGENT_SELECT = "open_agent_select"
     SELECT_ARENA_AND_MATCH = "select_arena_and_match"
     RESPOND_MATCH_POPUP = "respond_match_popup"
     CONFIRM_AGENT = "confirm_agent"
@@ -97,6 +98,8 @@ class FrameObservation:
     phase: str
     round_num: int = 0
     lobby_coins: int | None = None
+    lobby_equipped_agent: str | None = None
+    early_bid_triggered: bool = False
     ref_min: int = 0
     ref_max: int = 0
     final_bid: FinalBidSnapshot | None = None
@@ -153,6 +156,30 @@ AGENT_OCR_NAMES: dict[str, str] = {
     "fiona": "菲欧妮",
 }
 
+# 大厅右侧头像上方黄色技能徽章 -> 代理人 ID（可直接识别当前已装备角色，无需误点切换）
+AGENT_SKILL_BADGES: dict[str, str] = {
+    "品类揭示": "yeshunguang",
+    "轮廓透视": "nicole",
+    "逐级揭示": "miyabi",
+    "高阶线索": "wanzhou",
+    "品质全显": "remiel",
+    "预知洞察": "vivian",
+    "Z级检测": "kafka",
+    "贵重检测": "nangongyu",
+    "免费线索": "peloyis",
+    "收藏揭示": "ellen",
+    "额外揭示": "severian",
+    "额外线索": "fiona",
+}
+
+
+def detect_lobby_equipped_agent(ocr_texts: list[str]) -> str | None:
+    """通过大厅右侧头像上方技能徽章文本识别当前已装备代理人 ID。"""
+    joined = " ".join(ocr_texts)
+    for badge, agent_id in AGENT_SKILL_BADGES.items():
+        if badge in joined:
+            return agent_id
+    return None
 # 1080p 线索卡位垂直区间（与 vision_scanner.ROI_CLUE_SLOT_BANDS_1080 一致）
 _SLOT_Y_BANDS_1080: tuple[tuple[int, int, int], ...] = (
     (1, 225, 458),
@@ -621,6 +648,7 @@ def plan_next_instruction(
     enable_clue_auction_ai: bool = True,
     clue_already_bought: bool = False,
     max_final_bid_cap: int = 0,
+    agent_switch_done: bool = False,
 ) -> ActionInstruction:
     """核心策略决策函数：把感知快照（含预测器决策）转化为唯一、可执行、带防重保护的操作指令。"""
     if obs.phase == "LOBBY":
@@ -628,6 +656,25 @@ def plan_next_instruction(
             ok, msg = check_nicole_asset_guard(obs.lobby_coins, enable_asset_guard)
             if not ok:
                 return ActionInstruction(command=CommandType.FAIL_STOP, reason=msg)
+
+        # 选人在点击匹配之前：若配置了目标代理人且大厅当前装备角色不符，先点右侧头像切换
+        target_agent = "nicole" if strategy == "nicole_pressure_310w" else preferred_agent
+        if (
+            target_agent
+            and target_agent != "keep"
+            and not agent_switch_done
+            and obs.lobby_equipped_agent != target_agent
+        ):
+            target_cn = AGENT_OCR_NAMES.get(target_agent, target_agent)
+            cur_cn = AGENT_OCR_NAMES.get(obs.lobby_equipped_agent or "", "未知")
+            return ActionInstruction(
+                command=CommandType.OPEN_AGENT_SELECT,
+                target_area="大厅-切换代理人头像",
+                target_text=target_cn,
+                wait_seconds=1.2,
+                reason=f"大厅选人前置检查：当前角色={cur_cn}，点击右侧头像切换为「{target_cn}」",
+            )
+
         return ActionInstruction(
             command=CommandType.SELECT_ARENA_AND_MATCH,
             target_area=ARENA_AREA_MAP.get(arena_key, "大厅-新贵场卡片"),

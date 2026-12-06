@@ -23,6 +23,7 @@ from auction_afk.state_parser import (
     check_nicole_asset_guard,
     compute_dynamic_bid_cap,
     detect_bought_clue_this_round,
+    detect_lobby_equipped_agent,
     detect_phase_and_round,
     extract_lobby_coins,
     parse_currency_value,
@@ -74,6 +75,7 @@ def test_screen_info_yaml_valid() -> None:
         "迷宫诡域-拍卖大亨入口",
         "大厅-大众场卡片",
         "大厅-匹配按钮",
+        "大厅-切换代理人头像",
         "匹配-准备按钮",
         "匹配-拒绝按钮",
         "局内-参考估值顶部区",
@@ -454,9 +456,25 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
     assert cards[0].slot == 1 and cards[0].cost == 3_000 and cards[0].is_leading is False
     assert cards[1].slot == 2 and cards[1].cost == 3_000 and cards[1].is_leading is True
 
-    # 5. 大厅选新贵场 -> 选人选叶瞬光
+    # 5. 大厅前置选人检查：当前角色不符先点右侧头像切换 -> 选人选叶瞬光 -> 回到大厅已装备叶瞬光直接选新贵场匹配
+    assert detect_lobby_equipped_agent(["新贵场", "品类揭示", "匹配"]) == "yeshunguang"
+    assert detect_lobby_equipped_agent(["新贵场", "轮廓透视", "匹配"]) == "nicole"
+
+    inst_switch_agent = plan_next_instruction(
+        obs=FrameObservation(phase="LOBBY", lobby_coins=6_266_418, lobby_equipped_agent="nicole"),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=0.0,
+    )
+    assert inst_switch_agent.command == CommandType.OPEN_AGENT_SELECT
+    assert inst_switch_agent.target_area == "大厅-切换代理人头像"
+
     inst_lobby = plan_next_instruction(
-        obs=FrameObservation(phase="LOBBY", lobby_coins=6_266_418),
+        obs=FrameObservation(phase="LOBBY", lobby_coins=6_266_418, lobby_equipped_agent="yeshunguang"),
         strategy="predictor_smart_play",
         arena_key="upstart",
         base_cap=0,
