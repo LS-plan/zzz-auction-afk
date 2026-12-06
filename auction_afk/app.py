@@ -109,6 +109,7 @@ class AuctionAfkApp(ZApplication):
         self.settlement_recorded_for_match: bool = False
         self.match_ref_min: int = 0
         self.match_ref_max: int = 0
+        self._pending_ref_pair: tuple[int, int] | None = None
         self.match_max_observed_bid: int = 0
         self.unknown_streak: int = 0
         self.nav_non_world_streak: int = 0
@@ -135,6 +136,7 @@ class AuctionAfkApp(ZApplication):
         self.saw_match_popup = False
         self.match_ref_min = 0
         self.match_ref_max = 0
+        self._pending_ref_pair = None
         self.match_max_observed_bid = 0
         self.last_bid_submit_ts = 0.0
         self.bid_cooldown_sec = 0.0
@@ -370,22 +372,67 @@ class AuctionAfkApp(ZApplication):
 
         if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
             self._decision_gate.on_phase_or_round_change(phase, round_num)
-            # 优先使用单行极速 OCR 解析参考估值数字条，失败再退回整块 ROI
-            ref_line = self._ocr_single_line((460, 160, 895, 222))
-            ref_min_now, ref_max_now = parse_ref_range_from_header([ref_line]) if ref_line else (0, 0)
+            # 优先从整帧 OCR 的「参考估值 L ~ U」文本提取（避免单行裁剪把左侧硬币图标误读为多余首位数字！）
+            ref_min_now, ref_max_now = 0, 0
+            for idx_t, t_str in enumerate(full_texts):
+                if "~" in t_str or "～" in t_str:
+                    c_min, c_max = parse_ref_range_from_header([t_str])
+                    if c_min > 0 and c_max >= c_min:
+                        ref_min_now, ref_max_now = c_min, c_max
+                        break
+                if "参考估值" in t_str and idx_t + 1 < len(full_texts):
+                    c_min, c_max = parse_ref_range_from_header([full_texts[idx_t + 1]])
+                    if c_min > 0 and (c_max == 0 or c_max >= c_min):
+                        ref_min_now, ref_max_now = c_min, c_max
+                        break
+            if ref_min_now == 0:
+                # x0=505 跳过数字左侧的圆形硬币图标，杜绝把图标误读为首位数字（如 816,600 -> 8,816,600）
+                ref_line = self._ocr_single_line((505, 160, 895, 222))
+                ref_min_now, ref_max_now = parse_ref_range_from_header([ref_line]) if ref_line else (0, 0)
             if ref_min_now == 0:
                 header_texts, _ = self._ocr_roi(ROI_HEADER_REF)
                 ref_min_now, ref_max_now = parse_ref_range_from_header(header_texts)
-            if (
-                round_num == 1
-                and self.match_ref_min > 0
-                and 0 < ref_min_now < self.match_ref_min * 0.5
-            ):
-                self._reset_match_state()
-            if ref_min_now > self.match_ref_min:
-                self.match_ref_min = ref_min_now
-            if ref_max_now > 0 and (self.match_ref_max == 0 or ref_max_now < self.match_ref_max):
-                self.match_ref_max = ref_max_now
+
+            # 场次合理性护栏 + 2 帧一致防抖 + ref_min <= ref_max 强制不变式（彻底杜绝脏帧永久毒化整局与预测器）
+            arena_ref_ceil = 2_000_000 if self.config.effective_arena == "public" else (
+                15_000_000 if self.config.effective_arena == "upstart" else 40_000_000
+            )
+            valid_pair = (
+                2_000 <= ref_min_now <= arena_ref_ceil
+                and (ref_max_now == 0 or (ref_min_now <= ref_max_now <= arena_ref_ceil * 2))
+            )
+            if valid_pair:
+                if (
+                    round_num == 1
+                    and self.match_ref_min > 0
+                    and 0 < ref_min_now < self.match_ref_min * 0.5
+                ):
+                    self._reset_match_state()
+                # 若当前缓存已异常倒挂（ref_min > ref_max），直接用新的合法区间覆盖修正
+                if self.match_ref_min > 0 and self.match_ref_max > 0 and self.match_ref_min > self.match_ref_max:
+                    self.match_ref_min = ref_min_now
+                    self.match_ref_max = ref_max_now
+                    self._pending_ref_pair = None
+                elif self.match_ref_min == 0:
+                    self.match_ref_min = ref_min_now
+                    if ref_max_now >= ref_min_now:
+                        self.match_ref_max = ref_max_now
+                else:
+                    # 仅当新下限 <= 合法上限，且大跨度跳变（>25%）经过连续 2 帧一致确认时才采信
+                    eff_max_guard = ref_max_now if ref_max_now >= ref_min_now else self.match_ref_max
+                    big_jump = (
+                        ref_min_now > self.match_ref_min * 1.25
+                        or (ref_max_now > 0 and self.match_ref_max > 0 and ref_max_now < self.match_ref_max * 0.65)
+                    )
+                    pair_now = (ref_min_now, ref_max_now)
+                    if not big_jump or self._pending_ref_pair == pair_now:
+                        if ref_min_now >= self.match_ref_min and (eff_max_guard == 0 or ref_min_now <= eff_max_guard):
+                            self.match_ref_min = ref_min_now
+                        if ref_max_now >= self.match_ref_min and (self.match_ref_max == 0 or ref_max_now <= self.match_ref_max):
+                            self.match_ref_max = ref_max_now
+                        self._pending_ref_pair = None
+                    else:
+                        self._pending_ref_pair = pair_now
 
             countdown_sec: int | None = None
             if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "FINAL_BID"):
@@ -489,14 +536,24 @@ class AuctionAfkApp(ZApplication):
                 )
             self._log_phase_change(phase, round_num, full_texts, extra_diag)
 
+            sane_ref_min = (
+                self.match_ref_min
+                if (self.match_ref_min > 0 and (self.match_ref_max == 0 or self.match_ref_min <= self.match_ref_max))
+                else None
+            )
+            sane_ref_max = (
+                self.match_ref_max
+                if (self.match_ref_max > 0 and (sane_ref_min is None or self.match_ref_max >= sane_ref_min))
+                else None
+            )
             bridge_payload = {
                 "source": "onedragon_auction_afk",
                 "phase": phase,
                 "round_num": round_num,
                 "countdown_sec": countdown_sec,
                 "arena": self.config.effective_arena,
-                "ref_min": self.match_ref_min if self.match_ref_min > 0 else None,
-                "ref_max": self.match_ref_max if self.match_ref_max > 0 else None,
+                "ref_min": sane_ref_min,
+                "ref_max": sane_ref_max,
                 "highest_bid": final_snap.highest_bid if final_snap else None,
                 "my_bid": final_snap.my_bid if final_snap else None,
                 "is_leading": final_snap.is_leading if final_snap else None,

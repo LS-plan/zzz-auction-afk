@@ -167,7 +167,7 @@ def is_auction_slot_leading(screen_rgb: np.ndarray, slot: int) -> bool:
 
 
 def is_continue_btn_enabled(screen_rgb: np.ndarray) -> bool:
-    """判断线索购买右下角「继续」按钮是否处于高亮可点击态（点击后会变灰暗）。"""
+    """判断线索购买/公共线索右下角「继续」按钮是否处于高亮可点击态（黑底白字，白字占 ~4%~6% 像素）。"""
     frame = _to_1080_rgb(screen_rgb)
     if frame is None:
         return False
@@ -176,8 +176,10 @@ def is_continue_btn_enabled(screen_rgb: np.ndarray) -> bool:
     if patch.size == 0:
         return False
     gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
-    p92 = float(np.percentile(gray, 92))
-    return p92 >= 145.0
+    # 实机验证：可点态黑底白字 p92=120~146（旧阈值 145 必然误判灰态！），而 p98=214~216、亮像素(>165)占 4.5%~6.0%
+    p98 = float(np.percentile(gray, 98))
+    bright_ratio = float((gray >= 165).mean())
+    return p98 >= 175.0 and bright_ratio >= 0.018
 
 
 class FrameDiffGate:

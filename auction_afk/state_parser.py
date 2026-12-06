@@ -957,14 +957,14 @@ def plan_next_instruction(
                 wait_seconds=1.1,
                 reason=f"第{obs.round_num or '?'}回合我方头像已打勾，等待其他玩家确认中",
             )
-        if clue_already_skipped or not obs.continue_btn_enabled:
+        if clue_already_skipped:
             return ActionInstruction(
                 command=CommandType.WAIT,
                 wait_seconds=1.1,
-                reason=f"第{obs.round_num or '?'}回合已完成准备（继续已灰），等待其他玩家确认中",
+                reason=f"第{obs.round_num or '?'}回合已点击继续，等待其他玩家确认中",
             )
 
-        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI 决策购买最优线索卡
+        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI 决策购买最优线索卡（不依赖继续按钮亮暗！）
         if (
             strategy == "predictor_smart_play"
             and enable_clue_buy_ai
@@ -990,6 +990,13 @@ def plan_next_instruction(
                     wait_seconds=0.6,
                     reason=f"第{obs.round_num or '?'}回合等待预测器完成线索评估（暂不跳过）",
                 )
+
+        if not obs.continue_btn_enabled:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                wait_seconds=1.0,
+                reason=f"第{obs.round_num or '?'}回合继续按钮暂不可点，等待画面就绪",
+            )
 
         skip_note = (
             f"第{obs.round_num or '?'}回合已购完本轮线索，点击「继续」进入下一阶段"
@@ -1221,9 +1228,13 @@ def parse_settlement_snapshot(ocr_texts: list[str]) -> SettlementSnapshot:
     if m_net:
         net_delta = parse_currency_value(m_net.group(1)) or 0
 
+    lost_hit = any(k in joined for k in ("BID LOST", "BID IOST", "失之交臂", "焉知非福"))
     won = (
-        any(k in joined for k in ("满载而归", "BID WON", "血本无归", "高价接盘", "拍下", "恭喜获得"))
-        or (not dividend and "BID LOST" not in joined and "失之交臂" not in joined and net_delta < 0)
+        not lost_hit
+        and (
+            any(k in joined for k in ("满载而归", "BID WON", "血本无归", "高价接盘", "拍下", "恭喜获得"))
+            or (not dividend and net_delta < 0)
+        )
     )
 
     return SettlementSnapshot(
