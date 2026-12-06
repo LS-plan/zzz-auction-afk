@@ -58,6 +58,7 @@ class PredictorBridgeClient:
         self.min_interval_sec = min_interval_sec
         self.last_trust_demand_pct: float = 35.0
         self.last_decision: dict[str, Any] | None = None
+        self.last_rtt_ms: float = 0.0
         self.is_online: bool = False
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
@@ -110,6 +111,7 @@ class PredictorBridgeClient:
             if b64:
                 req_payload["frame_jpeg_b64"] = b64
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+        t0 = time.perf_counter()
         try:
             req = urllib.request.Request(
                 self.url,
@@ -119,6 +121,7 @@ class PredictorBridgeClient:
             )
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
+                self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 if raw:
                     data = json.loads(raw)
                     self.apply_server_feedback(data)
@@ -126,6 +129,7 @@ class PredictorBridgeClient:
                     dec = data.get("decision")
                     return dec if isinstance(dec, dict) else None
         except Exception:
+            self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self.is_online = False
         return None
 

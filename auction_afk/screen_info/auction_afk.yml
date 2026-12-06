@@ -74,3 +74,9 @@ area_list:
   - area_name: 结算-下一步按钮
     pc_rect: [780, 890, 1140, 990]
     text: 下一步
+  - area_name: 选物-前往仓库按钮
+    pc_rect: [710, 795, 955, 865]
+    text: 前往仓库
+  - area_name: 选物-下一步按钮
+    pc_rect: [978, 795, 1245, 865]
+    text: 下一步

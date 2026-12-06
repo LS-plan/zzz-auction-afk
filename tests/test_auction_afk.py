@@ -86,6 +86,8 @@ def test_screen_info_yaml_valid() -> None:
         "终局-最低出价按钮",
         "终局-确认出价按钮",
         "结算-下一步按钮",
+        "选物-前往仓库按钮",
+        "选物-下一步按钮",
     } <= area_names
 
 
@@ -117,7 +119,12 @@ def test_phase_and_round_detection() -> None:
     )
     assert detect_phase_and_round(["最终拍卖", "出价阶段", "我的出价", "最低出价"]) == ("FINAL_BID", 4)
     assert detect_phase_and_round(["BID LOST", "焉知非福", "盲盒价值", "4,922,750"]) == ("SETTLEMENT", 0)
-    assert detect_phase_and_round(["选择物品，放入研究站仓库", "下一步"]) == ("REWARD_SELECT", 0)
+    assert detect_phase_and_round(["选择物品，放入研究站仓库", "前往仓库", "下一步"]) == ("REWARD_SELECT", 4)
+    assert detect_phase_and_round(["非研究站所需物品已转化为竞拍硬币", "下一步"]) == ("REWARD_SELECT", 4)
+    assert detect_phase_and_round(["未选择任何物品将转化为竞拍硬币", "取消", "确认"]) == (
+        "REWARD_CONFIRM_MODAL",
+        4,
+    )
     assert detect_phase_and_round(["目标", "日常", "训练", "作战", "周期征讨", "迷宫诡域：暗狱求生", "前往"]) == (
         "QUICK_MANUAL",
         0,
@@ -611,7 +618,33 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
     )
     assert inst_fb_offline.command == CommandType.SUBMIT_MIN_BID and inst_fb_offline.dynamic_bid_cap == 1_773_345
 
-    # 10. 压缩帧 JPEG Base64 编码 + 客户端自适应反馈校验
+    # 10. 战利品选物弹窗 & 二次确认弹窗指令
+    inst_rw = plan_next_instruction(
+        obs=FrameObservation(phase="REWARD_SELECT", round_num=4),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_rw.command == CommandType.CONFIRM_REWARD_SELECT_NEXT
+    assert inst_rw.target_area == "选物-下一步按钮"
+
+    inst_rw_cfm = plan_next_instruction(
+        obs=FrameObservation(phase="REWARD_CONFIRM_MODAL", round_num=4),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_rw_cfm.command == CommandType.CONFIRM_REWARD_MODAL
+
+    # 11. 压缩帧 JPEG Base64 编码 + 客户端自适应反馈校验
     b64 = encode_frame_jpeg_b64(np.zeros((1080, 1920, 3), dtype=np.uint8))
     assert b64 is not None and len(b64) > 100
     cli = PredictorBridgeClient("http://127.0.0.1:8765")

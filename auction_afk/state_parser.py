@@ -34,6 +34,8 @@ class CommandType(str, Enum):
     SUBMIT_MIN_BID = "submit_min_bid"
     HOLD_OR_EAT_DIVIDEND = "hold_or_eat_dividend"
     CONFIRM_SETTLEMENT_NEXT = "confirm_settlement_next"
+    CONFIRM_REWARD_SELECT_NEXT = "confirm_reward_select_next"
+    CONFIRM_REWARD_MODAL = "confirm_reward_modal"
     FAIL_STOP = "fail_stop"
 
 
@@ -314,18 +316,29 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     if m_rd:
         round_num = int(m_rd.group(1))
 
-    # 1. 放弃线索二次确认弹窗
+    # 1. 二次确认弹窗：战利品选物未选确认 vs 放弃线索确认
     if (
         "取消" in joined
         and any(k in joined for k in ("确认", "确定"))
-        and any(k in joined for k in ("未购买", "放弃", "跳过", "线索", "继续"))
         and "匹配成功" not in joined
     ):
-        return "CLUE_CONFIRM_MODAL", round_num
+        if any(k in joined for k in ("未选择", "研究站", "仓库", "转化为竞拍硬币")):
+            return "REWARD_CONFIRM_MODAL", 4
+        if any(k in joined for k in ("未购买", "放弃", "跳过", "线索", "继续")):
+            return "CLUE_CONFIRM_MODAL", round_num
 
     # 2. 战利品选物与结算
-    if any(k in joined for k in ("选择物品", "放入研究站仓库", "前往仓库")):
-        return "REWARD_SELECT", round_num
+    if any(
+        k in joined
+        for k in (
+            "选择物品",
+            "放入研究站仓库",
+            "前往仓库",
+            "未选择的物品也转化为竞拍硬币",
+            "非研究站所需物品",
+        )
+    ):
+        return "REWARD_SELECT", 4
     if any(
         k in joined
         for k in ("满载而归", "失之交臂", "焉知非福", "BID WON", "BID LOST", "盲盒价值")
@@ -838,13 +851,30 @@ def plan_next_instruction(
             reason=f"{bid_expr} > 收手阈值 {dyn_cap:,}（{cap_note}），不再加价坐等吃25%分红",
         )
 
-    if obs.phase in ("SETTLEMENT", "REWARD_SELECT"):
+    if obs.phase == "REWARD_CONFIRM_MODAL":
+        return ActionInstruction(
+            command=CommandType.CONFIRM_REWARD_MODAL,
+            target_text="确认",
+            wait_seconds=1.2,
+            reason="战利品选物二次确认弹窗：点击「确认」将未选物品转化为竞拍硬币",
+        )
+
+    if obs.phase == "REWARD_SELECT":
+        return ActionInstruction(
+            command=CommandType.CONFIRM_REWARD_SELECT_NEXT,
+            target_text="下一步",
+            target_area="选物-下一步按钮",
+            wait_seconds=1.4,
+            reason="战利品选物界面（选择物品放入研究站仓库）：点击「下一步」自动转化为竞拍硬币",
+        )
+
+    if obs.phase == "SETTLEMENT":
         return ActionInstruction(
             command=CommandType.CONFIRM_SETTLEMENT_NEXT,
             target_text="下一步",
             target_area="结算-下一步按钮",
             wait_seconds=1.5,
-            reason="结算/选物完成：自动点击「下一步」归档并返回大厅",
+            reason="对局结算完成：自动点击「下一步」归档并返回大厅",
         )
 
     return ActionInstruction(

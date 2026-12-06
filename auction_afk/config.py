@@ -202,8 +202,8 @@ class AuctionAfkConfig(ApplicationConfig):
 
     @property
     def enable_bg_virtual_click(self) -> bool:
-        """游戏切到后台时使用窗口消息虚拟鼠标/按键，不抢前台焦点、不移动物理光标。"""
-        return bool(self.get("enable_bg_virtual_click", True))
+        """非前台且未开一条龙后台模式时，尝试窗口消息虚拟点击（默认关闭，推荐走一条龙标准前台/后台点击）。"""
+        return bool(self.get("enable_bg_virtual_click", False))
 
     @enable_bg_virtual_click.setter
     def enable_bg_virtual_click(self, new_value: bool) -> None:
