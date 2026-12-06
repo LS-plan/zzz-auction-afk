@@ -90,7 +90,7 @@ class AuctionAfkApp(ZApplication):
         self.auction_cooldown_sec: float = 0.0
         self.last_clue_skip_ts: float = 0.0
         self.clue_skipped_rounds: set[int] = set()
-        self.clue_bought_rounds: set[int] = set()
+        self.clue_buy_attempts: dict[int, int] = {}
         self.settlement_recorded_for_match: bool = False
         self.match_ref_min: int = 0
         self.match_ref_max: int = 0
@@ -118,7 +118,7 @@ class AuctionAfkApp(ZApplication):
         self.auction_cooldown_sec = 0.0
         self.last_clue_skip_ts = 0.0
         self.clue_skipped_rounds.clear()
-        self.clue_bought_rounds.clear()
+        self.clue_buy_attempts.clear()
         self._frame_gate.reset()
         self._idle_skip_streak = 0
 
@@ -159,6 +159,34 @@ class AuctionAfkApp(ZApplication):
                 if kw in str(text) and getattr(mrl, "max", None) is not None:
                     c = mrl.max.center
                     return Point(int(round(c.x * sx)), int(round(c.y * sy)))
+        return None
+
+    def _find_ocr_center_in_rect(
+        self,
+        ocr_map: dict,
+        keywords: tuple[str, ...],
+        rect_1080: tuple[int, int, int, int],
+    ) -> Point | None:
+        """在指定 1080p 区域内精确查找关键词中心点（避免同名按钮如多个「前往」误点）。"""
+        img = self.last_screenshot
+        h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+        sx, sy = REF_W / float(w), REF_H / float(h)
+        x0, y0, x1, y1 = rect_1080
+        for kw in keywords:
+            for text, mrl in ocr_map.items():
+                if kw not in str(text):
+                    continue
+                results = getattr(mrl, "results", None)
+                if not results:
+                    max_r = getattr(mrl, "max", None)
+                    results = [max_r] if max_r is not None else []
+                for res in results:
+                    c = getattr(res, "center", None)
+                    if c is None:
+                        continue
+                    px, py = int(round(c.x * sx)), int(round(c.y * sy))
+                    if x0 <= px <= x1 and y0 <= py <= y1:
+                        return Point(px, py)
         return None
 
     def _click_area_smart(self, area_name: str) -> bool:
@@ -320,7 +348,9 @@ class AuctionAfkApp(ZApplication):
                         screen_rgb=self.last_screenshot,
                     )
                 else:
-                    self._bridge.push_async(bridge_payload)
+                    # 公共线索公示阶段也透传截屏，确保预测器不漏抓纯文字公共线索
+                    push_frame = self.last_screenshot if phase == "CLUE_WAIT" else None
+                    self._bridge.push_async(bridge_payload, screen_rgb=push_frame)
 
             return FrameObservation(
                 phase=phase,
@@ -403,21 +433,21 @@ class AuctionAfkApp(ZApplication):
         if obs.phase in ("SETTLEMENT", "REWARD_SELECT"):
             self.unknown_streak = 0
             return self.round_success(status="去结算归档")
-        if obs.phase == "ACTIVITY_HUB":
+        if obs.phase in ("QUICK_MANUAL", "MAZE_HUB", "ACTIVITY_HUB"):
             self.unknown_streak = 0
             return self.round_success(status="去进入大厅")
 
         self.unknown_streak += 1
         if self.config.auto_enter_from_world and self.unknown_streak >= 3:
             self.unknown_streak = 0
-            self._log_sync("当前不在拍卖界面，转入自动导航（大世界 F2 -> 贝果计划 -> 拍卖大亨）", force=True)
+            self._log_sync("当前不在拍卖界面，转入自动导航（F2 -> 作战 -> 迷宫诡域前往 -> 拍卖大亨）", force=True)
             return self.round_success(status="去进入大厅")
 
         self._log_sync("检测当前画面中，等待过渡动画结束")
         return self.round_wait(status="等待画面识别", wait=1.0)
 
     # ------------------------------------------------------------------
-    # 节点 2：进入拍卖大厅（F2 -> 贝果计划 -> 拍卖大亨）
+    # 节点 2：进入拍卖大厅（F2 -> 作战 -> 周期征讨 -> 迷宫诡域前往 -> 拍卖大亨）
     # ------------------------------------------------------------------
     @node_from(from_name="检测当前画面", status="去进入大厅")
     @operation_node(name="进入拍卖大厅", node_max_retry_times=40)
@@ -440,43 +470,99 @@ class AuctionAfkApp(ZApplication):
             self.nav_non_world_streak = 0
             return self.round_success(status="回到检测")
 
+        joined = " ".join(str(k) for k in self._last_ocr_map)
+
+        # 1. 迷宫诡域主界面：直接点击右侧「拍卖大亨」卡片进入大厅
+        if obs.phase == "MAZE_HUB":
+            self.nav_non_world_streak = 0
+            pt = self._find_ocr_center_in_rect(
+                self._last_ocr_map,
+                ("拍卖大亨",),
+                (1260, 600, 1890, 830),
+            )
+            if pt is not None:
+                smart_click_point(
+                    self.ctx,
+                    pt,
+                    prefer_bg_virtual=self.config.enable_bg_virtual_click,
+                )
+            else:
+                self._click_area_smart("迷宫诡域-拍卖大亨入口")
+            self._log_sync("迷宫诡域主界面：点击「拍卖大亨」入口", force=True)
+            return self.round_wait(status="正在进入拍卖大亨大厅", wait=1.5)
+
+        # 2. F2 快捷手册：作战 -> 周期征讨 -> 迷宫诡域：暗狱求生 的「前往」
+        if obs.phase == "QUICK_MANUAL":
+            self.nav_non_world_streak = 0
+            if "迷宫诡域" in joined or "暗狱求生" in joined:
+                # 严格限定在上方「迷宫诡域：暗狱求生」卡片带内查找「前往」，绝不误点下方「迷失之地」的「前往」
+                pt_go = self._find_ocr_center_in_rect(
+                    self._last_ocr_map,
+                    ("前往",),
+                    (1250, 540, 1700, 730),
+                )
+                if pt_go is not None:
+                    smart_click_point(
+                        self.ctx,
+                        pt_go,
+                        prefer_bg_virtual=self.config.enable_bg_virtual_click,
+                    )
+                else:
+                    self._click_area_smart("手册-迷宫诡域前往")
+                self._log_sync("快捷手册：点击「迷宫诡域：暗狱求生」右侧「前往」", force=True)
+                return self.round_wait(status="正在进入迷宫诡域", wait=1.8)
+
+            if "周期征讨" in joined:
+                self._click_ocr_or_area(
+                    ("周期征讨",),
+                    fallback_area="手册-周期征讨页签",
+                    reuse_ocr_map=self._last_ocr_map,
+                )
+                self._log_sync("快捷手册·作战：点击左侧「周期征讨」", force=True)
+                return self.round_wait(status="切换到周期征讨", wait=1.2)
+
+            self._click_ocr_or_area(
+                ("作战",),
+                fallback_area="手册-作战页签",
+                reuse_ocr_map=self._last_ocr_map,
+            )
+            self._log_sync("快捷手册：点击顶部「作战」页签", force=True)
+            return self.round_wait(status="切换到作战页签", wait=1.2)
+
+        # 3. 其他活动入口页面兜底
         if obs.phase == "ACTIVITY_HUB":
             self.nav_non_world_streak = 0
-            if self._click_ocr_or_area(
-                ("前往参与", "开始游戏", "进入活动", "立即参与", "前往"),
-                reuse_ocr_map=self._last_ocr_map,
-            ):
-                self._log_sync("活动页：点击「前往/进入」进入拍卖大亨", force=True)
-                return self.round_wait(status="正在进入拍卖大亨", wait=1.5)
             if self._click_ocr_or_area(
                 ("拍卖大亨", "迷宫诡域"),
                 reuse_ocr_map=self._last_ocr_map,
             ):
-                self._log_sync("活动页：点击「拍卖大亨」入口", force=True)
-                return self.round_wait(status="打开拍卖大亨页签", wait=1.3)
+                self._log_sync("活动页：点击「拍卖大亨 / 迷宫诡域」入口", force=True)
+                return self.round_wait(status="进入目标活动页", wait=1.5)
             if self._click_ocr_or_area(
-                ("贝果计划",),
+                ("前往参与", "开始游戏", "进入活动", "立即参与", "前往"),
                 reuse_ocr_map=self._last_ocr_map,
             ):
-                self._log_sync("活动页：点击「贝果计划」页签", force=True)
-                return self.round_wait(status="打开贝果计划", wait=1.3)
+                self._log_sync("活动页：点击「前往/进入」", force=True)
+                return self.round_wait(status="正在进入活动", wait=1.5)
             return self.round_wait(status="等待活动页面加载", wait=1.2)
 
+        # 4. 大世界：按 F2 打开快捷手册
         current_screen = self.check_and_update_current_screen()
         if current_screen in ("大世界-普通", "大世界-勘域"):
             self.nav_non_world_streak = 0
-            self._log_sync(f"检测到当前位于 {current_screen}，按 F2 打开活动（贝果计划）", force=True)
+            self._log_sync(f"检测到当前位于 {current_screen}，按 F2 打开快捷手册（作战 -> 迷宫诡域）", force=True)
             smart_tap_key(
                 self.ctx,
                 "f2",
                 prefer_bg_virtual=self.config.enable_bg_virtual_click,
             )
-            return self.round_wait(status="已按F2等待活动界面", wait=1.8)
+            return self.round_wait(status="已按F2等待快捷手册", wait=1.8)
 
+        # 5. 处于其他未知菜单：先回大世界再按 F2
         self.nav_non_world_streak += 1
         if self.nav_non_world_streak >= 2:
             self.nav_non_world_streak = 0
-            self._log_sync("当前处于其他菜单界面，先返回大世界再按 F2 进入贝果计划", force=True)
+            self._log_sync("当前处于其他菜单界面，先返回大世界再按 F2 进入迷宫诡域", force=True)
             op = BackToNormalWorld(self.ctx, timeout_seconds=20)
             op.execute()
             return self.round_wait(status="已尝试返回大世界", wait=1.0)
@@ -620,7 +706,7 @@ class AuctionAfkApp(ZApplication):
         if inst.target_text:
             if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map):
                 time.sleep(0.35)
-        self._click_ocr_or_area(("确定", "确认"), fallback_area="选人-确定按钮")
+        self._click_ocr_or_area(("确认选择", "确定", "确认", "锁定"), fallback_area="选人-确定按钮")
         return self.round_wait(status="已确认代理人", wait=1.5)
 
     # ------------------------------------------------------------------
@@ -656,8 +742,9 @@ class AuctionAfkApp(ZApplication):
         if obs.phase in ("SETTLEMENT", "REWARD_SELECT", "LOBBY", "MATCH_POPUP"):
             return self.round_success(status="回到检测")
 
+        rd_key = obs.round_num if obs.round_num > 0 else 0
         already_bought = obs.bought_clue_this_round or (
-            obs.round_num > 0 and obs.round_num in self.clue_bought_rounds
+            rd_key > 0 and self.clue_buy_attempts.get(rd_key, 0) >= 2
         )
         already_skipped = (
             (obs.round_num > 0 and obs.round_num in self.clue_skipped_rounds)
@@ -680,8 +767,9 @@ class AuctionAfkApp(ZApplication):
         if inst.command == CommandType.BUY_CLUE_SLOT:
             self._log_sync(inst.reason, force=True)
             ok = self._click_area_smart(inst.target_area)
-            if ok and obs.round_num > 0:
-                self.clue_bought_rounds.add(obs.round_num)
+            if ok and rd_key > 0:
+                self.clue_buy_attempts[rd_key] = self.clue_buy_attempts.get(rd_key, 0) + 1
+            self._frame_gate.reset()
             return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
 
         if inst.command == CommandType.CONFIRM_CLUE_SKIP:

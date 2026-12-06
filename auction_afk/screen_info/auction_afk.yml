@@ -2,6 +2,18 @@ screen_id: auction_afk_main
 screen_name: 拍卖挂机-主流程画面
 pc_alt: false
 area_list:
+  - area_name: 手册-作战页签
+    pc_rect: [1268, 138, 1455, 218]
+    text: 作战
+  - area_name: 手册-周期征讨页签
+    pc_rect: [165, 325, 435, 440]
+    text: 周期征讨
+  - area_name: 手册-迷宫诡域前往
+    pc_rect: [1350, 622, 1605, 692]
+    text: 前往
+  - area_name: 迷宫诡域-拍卖大亨入口
+    pc_rect: [1310, 645, 1845, 790]
+    text: 拍卖大亨
   - area_name: 大厅-大众场卡片
     pc_rect: [280, 620, 710, 845]
     text: 大众场

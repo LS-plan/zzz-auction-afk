@@ -68,6 +68,10 @@ def test_screen_info_yaml_valid() -> None:
     assert yml["screen_id"] == "auction_afk_main"
     area_names = {a["area_name"] for a in yml["area_list"]}
     assert {
+        "手册-作战页签",
+        "手册-周期征讨页签",
+        "手册-迷宫诡域前往",
+        "迷宫诡域-拍卖大亨入口",
         "大厅-大众场卡片",
         "大厅-匹配按钮",
         "匹配-准备按钮",
@@ -75,7 +79,12 @@ def test_screen_info_yaml_valid() -> None:
         "局内-参考估值顶部区",
         "局内-盲盒棋盘区",
         "局内-右侧信息面板",
+        "局内-线索卡位1购买",
+        "局内-线索卡位2购买",
+        "局内-线索卡位3购买",
         "局内-右下继续按钮",
+        "终局-最低出价按钮",
+        "终局-确认出价按钮",
         "结算-下一步按钮",
     } <= area_names
 
@@ -109,6 +118,14 @@ def test_phase_and_round_detection() -> None:
     assert detect_phase_and_round(["最终拍卖", "出价阶段", "我的出价", "最低出价"]) == ("FINAL_BID", 4)
     assert detect_phase_and_round(["BID LOST", "焉知非福", "盲盒价值", "4,922,750"]) == ("SETTLEMENT", 0)
     assert detect_phase_and_round(["选择物品，放入研究站仓库", "下一步"]) == ("REWARD_SELECT", 0)
+    assert detect_phase_and_round(["目标", "日常", "训练", "作战", "周期征讨", "迷宫诡域：暗狱求生", "前往"]) == (
+        "QUICK_MANUAL",
+        0,
+    )
+    assert detect_phase_and_round(["辉金中枢", "智造工坊", "研发中心", "仓储枢纽", "拍卖大亨", "前往空洞"]) == (
+        "MAZE_HUB",
+        0,
+    )
     assert detect_phase_and_round(["贝果计划", "拍卖大亨", "前往参与"]) == ("ACTIVITY_HUB", 0)
 
 

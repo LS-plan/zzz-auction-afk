@@ -365,8 +365,23 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     ):
         return "LOBBY", 0
 
-    # 8. F2 活动 / 贝果计划入口页面
-    if any(k in joined for k in ("贝果计划", "迷宫诡域", "拍卖大亨", "活动总览", "限时活动")):
+    # 8. 迷宫诡域主界面（点击右侧「拍卖大亨」卡片进入选场大厅）
+    if "拍卖大亨" in joined and any(
+        k in joined
+        for k in ("辉金中枢", "智造工坊", "研发中心", "仓储枢纽", "前往空洞", "解算中心", "赛季等级")
+    ):
+        return "MAZE_HUB", 0
+
+    # 9. F2 快捷手册（目标 / 日常 / 训练 / 作战 -> 周期征讨 -> 迷宫诡域：暗狱求生 前往）
+    manual_tabs_hit = sum(1 for k in ("目标", "日常", "训练", "作战", "战术") if k in joined)
+    if (
+        any(k in joined for k in ("迷宫诡域", "暗狱求生", "本周悬赏积分", "悬赏积分获取上限", "周期征讨"))
+        or ("作战" in joined and manual_tabs_hit >= 2)
+    ):
+        return "QUICK_MANUAL", 0
+
+    # 10. 其他活动入口页兜底
+    if any(k in joined for k in ("贝果计划", "拍卖大亨", "活动总览", "限时活动")):
         return "ACTIVITY_HUB", 0
 
     return "UNKNOWN", round_num

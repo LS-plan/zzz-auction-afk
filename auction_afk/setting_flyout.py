@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.app_setting.app_setting_flyout import AppSettingFlyout
@@ -26,6 +27,23 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
     """拍卖大亨挂机助手配置悬浮卡片（点击插件卡片齿轮按钮弹出）。"""
 
     def _setup_ui(self, layout: QVBoxLayout) -> None:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(540)
+        scroll.setMinimumWidth(520)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        container = QWidget(scroll)
+        container.setStyleSheet("background: transparent;")
+        inner_layout = QVBoxLayout(container)
+        inner_layout.setContentsMargins(0, 0, 8, 0)
+        inner_layout.setSpacing(6)
+        scroll.setWidget(container)
+        layout.addWidget(scroll)
+        layout = inner_layout
+
         self.strategy_opt = ComboBoxSettingCard(
             icon="",
             title="游玩/挂机策略",
@@ -146,7 +164,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.auto_enter_opt = SwitchSettingCard(
             icon="",
             title="自动从大世界 F2 进入拍卖大厅",
-            content="未在拍卖界面时自动识别当前页面，从大世界按 F2 经贝果计划进入大厅",
+            content="未在拍卖界面时自动按 F2 -> 作战 -> 周期征讨 -> 迷宫诡域前往 -> 拍卖大亨",
             margins=self.card_margins,
         )
         layout.addWidget(self.auto_enter_opt)
@@ -154,7 +172,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.bg_virtual_click_opt = SwitchSettingCard(
             icon="",
             title="后台免抢焦点虚拟鼠标",
-            content="游戏切到后台时使用窗口虚拟鼠标/按键消息投递，不抢窗口焦点、不拉动物理光标",
+            content="推荐保持游戏前台或开启一条龙原生后台模式；切后台时尝试窗口消息投递不抢焦点",
             margins=self.card_margins,
         )
         layout.addWidget(self.bg_virtual_click_opt)
