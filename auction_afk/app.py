@@ -135,6 +135,38 @@ class AuctionAfkApp(ZApplication):
             self._last_hud_msg = msg
             self._last_hud_log_ts = now
 
+    def _ocr_single_line(self, rect_1080: tuple[int, int, int, int]) -> str:
+        """优先调用一条龙单行极速 OCR（run_ocr_single_line strict_one_line=True），低版本自动降级。"""
+        img = self.last_screenshot
+        if img is None or img.size == 0:
+            return ""
+        h, w = img.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        x0, y0, x1, y1 = rect_1080
+        crop = img[
+            max(0, int(y0 * sy)) : min(h, int(y1 * sy)),
+            max(0, int(x0 * sx)) : min(w, int(x1 * sx)),
+        ]
+        if crop.size == 0:
+            return ""
+        fn = getattr(self.ctx.ocr, "run_ocr_single_line", None)
+        if callable(fn):
+            try:
+                res = fn(crop, strict_one_line=True)
+                if isinstance(res, str):
+                    return res.strip()
+            except TypeError:
+                try:
+                    res = fn(crop)
+                    if isinstance(res, str):
+                        return res.strip()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        texts, _ = self._ocr_roi(rect_1080)
+        return " ".join(texts).strip()
+
     def _ocr_roi(self, rect_1080: tuple[int, int, int, int] | None = None) -> tuple[list[str], dict]:
         """对整帧或指定 1080p 裁剪区域运行 OCR，返回文本列表与原始框字典。"""
         img = self.last_screenshot
@@ -304,8 +336,12 @@ class AuctionAfkApp(ZApplication):
             return FrameObservation(phase=phase, round_num=4)
 
         if phase in ("CLUE_BUY", "CLUE_AUCTION", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
-            header_texts, _ = self._ocr_roi(ROI_HEADER_REF)
-            ref_min_now, ref_max_now = parse_ref_range_from_header(header_texts)
+            # 优先使用单行极速 OCR 解析参考估值数字条，失败再退回整块 ROI
+            ref_line = self._ocr_single_line((460, 160, 895, 222))
+            ref_min_now, ref_max_now = parse_ref_range_from_header([ref_line]) if ref_line else (0, 0)
+            if ref_min_now == 0:
+                header_texts, _ = self._ocr_roi(ROI_HEADER_REF)
+                ref_min_now, ref_max_now = parse_ref_range_from_header(header_texts)
             if (
                 round_num == 1
                 and self.match_ref_min > 0
