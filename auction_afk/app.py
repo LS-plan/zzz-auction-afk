@@ -22,13 +22,16 @@ from .state_parser import (
     ARENA_DISPLAY_NAMES,
     ActionInstruction,
     CommandType,
+    DecisionStabilityGate,
     FinalBidSnapshot,
     FrameObservation,
     detect_bought_clue_this_round,
     detect_lobby_equipped_agent,
     detect_phase_and_round,
     extract_lobby_coins,
+    parse_countdown_seconds,
     parse_final_bid_snapshot,
+    parse_private_clue_cards_from_ocr,
     parse_ref_range_from_header,
     parse_settlement_snapshot,
     parse_shop_clue_cards_from_ocr,
@@ -105,6 +108,11 @@ class AuctionAfkApp(ZApplication):
         self._last_phase_logged: tuple[str, int] = ("", -1)
         self._last_ocr_map: dict = {}
         self._frame_gate = FrameDiffGate(threshold=1.15)
+        self._decision_gate = DecisionStabilityGate(
+            dwell_seconds=1.6,
+            min_countdown_for_dwell=5,
+            min_consistent_hits=2,
+        )
         self._idle_skip_streak: int = 0
         self._bridge = PredictorBridgeClient(base_url=config.predictor_url)
 
@@ -125,6 +133,7 @@ class AuctionAfkApp(ZApplication):
         self.clue_skipped_rounds.clear()
         self.clue_buy_attempts.clear()
         self._frame_gate.reset()
+        self._decision_gate.reset()
         self._idle_skip_streak = 0
 
     def _log_sync(self, msg: str, *, force: bool = False) -> None:
@@ -341,7 +350,8 @@ class AuctionAfkApp(ZApplication):
             self._log_phase_change(phase, 4, full_texts)
             return FrameObservation(phase=phase, round_num=4)
 
-        if phase in ("CLUE_BUY", "CLUE_AUCTION", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
+        if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
+            self._decision_gate.on_phase_or_round_change(phase, round_num)
             # 优先使用单行极速 OCR 解析参考估值数字条，失败再退回整块 ROI
             ref_line = self._ocr_single_line((460, 160, 895, 222))
             ref_min_now, ref_max_now = parse_ref_range_from_header([ref_line]) if ref_line else (0, 0)
@@ -359,11 +369,16 @@ class AuctionAfkApp(ZApplication):
             if ref_max_now > 0 and (self.match_ref_max == 0 or ref_max_now < self.match_ref_max):
                 self.match_ref_max = ref_max_now
 
+            countdown_sec: int | None = None
+            if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "FINAL_BID"):
+                timer_line = self._ocr_single_line((910, 20, 1010, 100))
+                countdown_sec = parse_countdown_seconds(timer_line)
+
             board_stats = quick_scan_board_hsv(self.last_screenshot)
             p1_ready = is_player1_ready_clue(self.last_screenshot)
             cont_enabled = is_continue_btn_enabled(self.last_screenshot)
             joined_full = " ".join(full_texts)
-            if "抢拍阶段" in joined_full and not self.early_bid_triggered:
+            if ("抢拍阶段" in joined_full or phase == "EARLY_BID_CLUES") and not self.early_bid_triggered:
                 self.early_bid_triggered = True
                 log.info(
                     f"[拍卖挂机][感知] 检测到玩家触发提前抢拍（第{round_num or '?'}回合），"
@@ -377,6 +392,7 @@ class AuctionAfkApp(ZApplication):
             img_h, img_w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
 
             shop_clues = ()
+            awarded_private_clues: tuple[str, ...] = ()
             bought_clue = False
             if phase in ("CLUE_BUY", "CLUE_AUCTION"):
                 lead_slots = {
@@ -390,6 +406,12 @@ class AuctionAfkApp(ZApplication):
                 )
                 if phase == "CLUE_BUY":
                     bought_clue = detect_bought_clue_this_round(full_texts)
+            elif phase == "EARLY_BID_CLUES":
+                awarded_private_clues = parse_private_clue_cards_from_ocr(
+                    ocr_map,
+                    img_w=img_w,
+                    img_h=img_h,
+                )
 
             final_snap = None
             if phase == "FINAL_BID":
@@ -409,8 +431,10 @@ class AuctionAfkApp(ZApplication):
                 )
 
             extra_diag = (
+                f"倒计时={countdown_sec if countdown_sec is not None else '-'}s "
                 f"ref={self.match_ref_min:,}~{self.match_ref_max:,} "
-                f"线索卡={len(shop_clues)} 已购={bought_clue} 1P绿勾={p1_ready} 继续亮={cont_enabled}"
+                f"线索卡={len(shop_clues)} 私密线索={len(awarded_private_clues)} "
+                f"已购={bought_clue} 1P绿勾={p1_ready} 继续亮={cont_enabled}"
             )
             if final_snap is not None:
                 extra_diag += (
@@ -423,6 +447,7 @@ class AuctionAfkApp(ZApplication):
                 "source": "onedragon_auction_afk",
                 "phase": phase,
                 "round_num": round_num,
+                "countdown_sec": countdown_sec,
                 "arena": self.config.effective_arena,
                 "ref_min": self.match_ref_min if self.match_ref_min > 0 else None,
                 "ref_max": self.match_ref_max if self.match_ref_max > 0 else None,
@@ -433,6 +458,7 @@ class AuctionAfkApp(ZApplication):
                 "agent_id": self._effective_agent_id(),
                 "skill_triggered": skill_triggered,
                 "shop_clues": [c.to_bridge_dict() for c in shop_clues],
+                "awarded_private_clues": list(awarded_private_clues),
                 "risk_profile": self.config.predictor_risk_profile,
                 "max_clue_buy_cost": self.config.max_clue_buy_cost,
                 "max_clue_auction_cost": self.config.max_clue_auction_cost,
@@ -463,12 +489,17 @@ class AuctionAfkApp(ZApplication):
                             f"[拍卖挂机][预测器] 决策未就绪/离线 (RTT={self._bridge.last_rtt_ms:.0f}ms)，将使用保底策略"
                         )
                 else:
-                    push_frame = self.last_screenshot if phase == "CLUE_WAIT" else None
-                    self._bridge.push_async(bridge_payload, screen_rgb=push_frame)
+                    push_frame = self.last_screenshot if phase in ("CLUE_WAIT", "EARLY_BID_CLUES") else None
+                    self._bridge.push_async(
+                        bridge_payload,
+                        screen_rgb=push_frame,
+                        force=(phase == "EARLY_BID_CLUES"),
+                    )
 
             return FrameObservation(
                 phase=phase,
                 round_num=round_num,
+                countdown_sec=countdown_sec,
                 early_bid_triggered=self.early_bid_triggered,
                 ref_min=self.match_ref_min,
                 ref_max=self.match_ref_max,
@@ -477,6 +508,7 @@ class AuctionAfkApp(ZApplication):
                 player1_ready=p1_ready,
                 continue_btn_enabled=cont_enabled,
                 shop_clues=shop_clues,
+                awarded_private_clues=awarded_private_clues,
                 bought_clue_this_round=bought_clue,
                 skill_triggered=skill_triggered,
                 predictor_decision=predictor_decision,
@@ -544,7 +576,7 @@ class AuctionAfkApp(ZApplication):
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
             self.unknown_streak = 0
             return self.round_success(status="去线索购买")
-        if obs.phase == "CLUE_WAIT":
+        if obs.phase in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             self.unknown_streak = 0
             return self.round_success(status="去公共线索等待")
         if obs.phase == "CLUE_AUCTION":
@@ -588,6 +620,7 @@ class AuctionAfkApp(ZApplication):
             "CHAR_SELECT",
             "CLUE_BUY",
             "CLUE_AUCTION",
+            "EARLY_BID_CLUES",
             "CLUE_WAIT",
             "FINAL_BID",
             "SETTLEMENT",
@@ -875,7 +908,7 @@ class AuctionAfkApp(ZApplication):
         )
         obs = self._observe_frame(request_decision=want_decision)
 
-        if obs.phase == "CLUE_WAIT":
+        if obs.phase in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="进入公共线索")
         if obs.phase == "CLUE_AUCTION":
             return self.round_success(status="进入线索抢拍")
@@ -907,12 +940,24 @@ class AuctionAfkApp(ZApplication):
         )
 
         if inst.command == CommandType.BUY_CLUE_SLOT:
-            self._log_sync(f"[指令] {inst.reason}", force=True)
+            gate_status, held_sec = self._decision_gate.evaluate(
+                ("CLUE_BUY", rd_key, inst.slot),
+                obs.countdown_sec,
+                time.monotonic(),
+            )
+            if gate_status == "already_executed":
+                return self.round_wait(status="已执行本轮买线索指令", wait=0.9)
+            if gate_status in ("holding_first", "holding"):
+                return self.round_wait(status="买线索指令稳态确认中", wait=0.55)
+            dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
+            self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
             ok = self._click_area_smart(inst.target_area)
             if ok and rd_key > 0:
                 self.clue_buy_attempts[rd_key] = self.clue_buy_attempts.get(rd_key, 0) + 1
             self._frame_gate.reset()
             return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
+
+        self._decision_gate.clear_pending()
 
         if inst.command == CommandType.CONFIRM_CLUE_SKIP:
             self._log_sync(f"[指令] {inst.reason}", force=True)
@@ -956,8 +1001,15 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="进入下轮线索购买")
         if obs.phase == "FINAL_BID":
             return self.round_success(status="进入终局")
-        if obs.phase != "CLUE_WAIT":
+        if obs.phase not in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="回到检测")
+
+        if obs.phase == "EARLY_BID_CLUES":
+            preview = " | ".join(obs.awarded_private_clues[:3]) if obs.awarded_private_clues else "识别中"
+            self._log_sync(
+                f"第{obs.round_num or '?'}回合抢拍获赠私密线索（已透传截屏与线索给预测器）| {preview}"
+            )
+            return self.round_wait(status=f"第{obs.round_num or '?'}回合抢拍私密线索公示", wait=1.0)
 
         self._log_sync(
             f"第{obs.round_num or '?'}回合公共线索/公示阶段（已透传截屏给预测器）| ref_min={obs.ref_min:,}"
@@ -981,7 +1033,7 @@ class AuctionAfkApp(ZApplication):
 
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
             return self.round_success(status="进入下轮线索购买")
-        if obs.phase == "CLUE_WAIT":
+        if obs.phase in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="进入公共线索")
         if obs.phase == "FINAL_BID":
             return self.round_success(status="进入终局")
@@ -1006,13 +1058,28 @@ class AuctionAfkApp(ZApplication):
         )
 
         if inst.command == CommandType.BID_CLUE_AUCTION:
-            self._log_sync(f"[指令] {inst.reason}", force=True)
+            slot_cost = next(
+                (c.cost for c in obs.shop_clues if c.slot == inst.slot),
+                0,
+            )
+            gate_status, held_sec = self._decision_gate.evaluate(
+                ("CLUE_AUCTION", obs.round_num, inst.slot, slot_cost),
+                obs.countdown_sec,
+                time.monotonic(),
+            )
+            if gate_status == "already_executed":
+                return self.round_wait(status="当前抢拍价位已执行一次", wait=0.9)
+            if gate_status in ("holding_first", "holding"):
+                return self.round_wait(status="线索抢拍指令稳态确认中", wait=0.55)
+            dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
+            self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
             ok = self._click_area_smart(inst.target_area)
             if ok:
                 self.last_auction_bid_ts = time.monotonic()
                 self.auction_cooldown_sec = inst.cooldown_seconds
             return self.round_wait(status=f"已竞价卡位#{inst.slot}", wait=inst.wait_seconds)
 
+        self._decision_gate.clear_pending()
         self._log_sync(inst.reason)
         return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
 
@@ -1056,7 +1123,18 @@ class AuctionAfkApp(ZApplication):
         )
 
         if inst.command == CommandType.SUBMIT_MIN_BID:
-            self._log_sync(f"[指令] {inst.reason}", force=True)
+            snap_highest = obs.final_bid.highest_bid if obs.final_bid is not None else 0
+            gate_status, held_sec = self._decision_gate.evaluate(
+                ("FINAL_BID", snap_highest),
+                obs.countdown_sec,
+                time.monotonic(),
+            )
+            if gate_status == "already_executed":
+                return self.round_wait(status="当前最高价已出价等待对手响应", wait=0.9)
+            if gate_status in ("holding_first", "holding"):
+                return self.round_wait(status="终局出价指令稳态确认中", wait=0.55)
+            dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
+            self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
             self._click_ocr_or_area(
                 ("最低出价",),
                 fallback_area="终局-最低出价按钮",
@@ -1068,6 +1146,7 @@ class AuctionAfkApp(ZApplication):
             self.bid_cooldown_sec = inst.cooldown_seconds
             return self.round_wait(status="已提交最低出价", wait=inst.wait_seconds)
 
+        self._decision_gate.clear_pending()
         self._log_sync(inst.reason)
         return self.round_wait(status="终局观望等待结算", wait=inst.wait_seconds)
 

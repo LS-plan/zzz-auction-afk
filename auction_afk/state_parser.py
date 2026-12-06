@@ -97,6 +97,7 @@ class FrameObservation:
 
     phase: str
     round_num: int = 0
+    countdown_sec: int | None = None
     lobby_coins: int | None = None
     lobby_equipped_agent: str | None = None
     early_bid_triggered: bool = False
@@ -108,9 +109,88 @@ class FrameObservation:
     player1_ready: bool = False
     continue_btn_enabled: bool = True
     shop_clues: tuple[ShopClueCard, ...] = ()
+    awarded_private_clues: tuple[str, ...] = ()
     bought_clue_this_round: bool = False
     skill_triggered: bool = False
     predictor_decision: dict[str, Any] | None = None
+
+
+class DecisionStabilityGate:
+    """竞拍决策稳态门控器：在剩余时间充足（>=5s）时，要求模型推荐连续维持 1.6s 以上才放行，且同一条件仅执行输出一次。"""
+
+    def __init__(
+        self,
+        *,
+        dwell_seconds: float = 1.6,
+        min_countdown_for_dwell: int = 5,
+        min_consistent_hits: int = 2,
+    ) -> None:
+        self.dwell_seconds = max(0.5, float(dwell_seconds))
+        self.min_countdown_for_dwell = max(1, int(min_countdown_for_dwell))
+        self.min_consistent_hits = max(1, int(min_consistent_hits))
+        self._pending_sig: tuple[Any, ...] | None = None
+        self._pending_since: float = 0.0
+        self._pending_hits: int = 0
+        self._last_executed_sig: tuple[Any, ...] | None = None
+        self._last_phase_round: tuple[str, int] = ("", -1)
+
+    def reset(self) -> None:
+        self._pending_sig = None
+        self._pending_since = 0.0
+        self._pending_hits = 0
+        self._last_executed_sig = None
+        self._last_phase_round = ("", -1)
+
+    def on_phase_or_round_change(self, phase: str, round_num: int) -> None:
+        key = (phase, round_num)
+        if key != self._last_phase_round:
+            self._last_phase_round = key
+            self._pending_sig = None
+            self._pending_since = 0.0
+            self._pending_hits = 0
+            self._last_executed_sig = None
+
+    def clear_pending(self) -> None:
+        self._pending_sig = None
+        self._pending_since = 0.0
+        self._pending_hits = 0
+
+    def evaluate(
+        self,
+        signature: tuple[Any, ...],
+        countdown_sec: int | None,
+        now: float,
+    ) -> tuple[str, float]:
+        """评估候选执行指令：返回 (status, elapsed_sec)。
+
+        status 取值：
+        - "already_executed": 同一条件已触发过一次，静默忽略，不重复输出与点击
+        - "holding_first": 首次捕获候选指令，开始蓄力计时
+        - "holding": 候选指令维持中但尚未达到 dwell_seconds，继续静默等待
+        - "execute": 满足稳态维持时长（或倒计时 < 5s 紧急放行），允许执行并输出一次
+        """
+        if signature == self._last_executed_sig:
+            return "already_executed", 0.0
+
+        urgent = countdown_sec is not None and 0 <= countdown_sec < self.min_countdown_for_dwell
+        if urgent:
+            self._last_executed_sig = signature
+            self.clear_pending()
+            return "execute", 0.0
+
+        if signature != self._pending_sig:
+            self._pending_sig = signature
+            self._pending_since = now
+            self._pending_hits = 1
+            return "holding_first", 0.0
+
+        self._pending_hits += 1
+        elapsed = max(0.0, now - self._pending_since)
+        if elapsed >= self.dwell_seconds and self._pending_hits >= self.min_consistent_hits:
+            self._last_executed_sig = signature
+            self.clear_pending()
+            return "execute", elapsed
+        return "holding", elapsed
 
 
 @dataclass(frozen=True)
@@ -236,6 +316,66 @@ def parse_ref_range_from_header(header_texts: list[str]) -> tuple[int, int]:
 def parse_ref_min_from_header(header_texts: list[str]) -> int:
     """从棋盘正上方「参考估值 L ~ U」区域提取绝对准确的最低下限 ref_min。"""
     return parse_ref_range_from_header(header_texts)[0]
+
+
+def parse_countdown_seconds(raw_text: str) -> int | None:
+    """解析顶部中央圆形倒计时数字（0~60 秒）。"""
+    m = re.search(r"(?<!\d)(\d{1,2})(?!\d)", raw_text.strip())
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if 0 <= val <= 60 else None
+
+
+def parse_private_clue_cards_from_ocr(
+    ocr_map: dict[str, Any],
+    img_w: int = 1920,
+    img_h: int = 1080,
+) -> tuple[str, ...]:
+    """从右侧 3 张卡位提取「抢拍获赠私密线索」的真实线索内容（无需点开「已有线索」）。"""
+    if not ocr_map or img_w <= 0 or img_h <= 0:
+        return ()
+    sx, sy = 1920.0 / float(img_w), 1080.0 / float(img_h)
+    boxes: list[tuple[float, float, str]] = []
+    for text, mrl in ocr_map.items():
+        clean = str(text).strip()
+        if not clean:
+            continue
+        results = getattr(mrl, "results", None)
+        if not results:
+            max_r = getattr(mrl, "max", None)
+            results = [max_r] if max_r is not None else []
+        for res in results:
+            c = getattr(res, "center", None)
+            if c is None:
+                continue
+            cx, cy = float(c.x) * sx, float(c.y) * sy
+            if cx >= 1320.0 and 220.0 <= cy <= 915.0:
+                boxes.append((cx, cy, clean))
+
+    if not boxes:
+        return ()
+
+    header_tokens = ("抢拍获赠私密线索", "获赠私密线索", "私密线索", "CLUE", "已有线索", "继续")
+    clues: list[str] = []
+    for _slot, y0, y1 in _SLOT_Y_BANDS_1080:
+        band = sorted(
+            [(cx, cy, txt) for cx, cy, txt in boxes if y0 <= cy < y1],
+            key=lambda t: (t[1], t[0]),
+        )
+        if not band:
+            continue
+        parts: list[str] = []
+        for _cx, _cy, txt in band:
+            if any(ht in txt for ht in header_tokens) and len(txt) <= 12:
+                continue
+            if re.fullmatch(r"[+★☆\*!！]+", txt):
+                continue
+            parts.append(txt)
+        merged = "".join(parts).strip()
+        if len(merged) >= 5:
+            clues.append(merged)
+    return tuple(clues)
 
 
 def parse_shop_clue_cards_from_ocr(
@@ -388,9 +528,18 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     if any(k in joined for k in ("最终拍卖", "出价阶段", "我的出价", "最低出价", "请提高出价")):
         return "FINAL_BID", 4
 
-    # 6. 线索购买 vs 线索拍卖(抢拍) vs 公共线索/等待
+    # 6. 线索购买 vs 抢拍获赠私密线索 vs 线索拍卖(抢拍) vs 公共线索/等待
     if "线索购买" in joined:
         return "CLUE_BUY", round_num
+    if any(k in joined for k in ("抢拍获赠私密线索", "获赠私密线索", "私密线索")):
+        return "EARLY_BID_CLUES", round_num
+    if (
+        "抢拍阶段" in joined
+        and "已有线索" in joined
+        and "继续" in joined
+        and not any(k in joined for k in ("竞价", "出价", "BID"))
+    ):
+        return "EARLY_BID_CLUES", round_num
     if any(k in joined for k in ("线索拍卖", "抢拍阶段")):
         return "CLUE_AUCTION", round_num
     if any(
