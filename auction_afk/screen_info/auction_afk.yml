@@ -83,3 +83,6 @@ area_list:
   - area_name: 选物-下一步按钮
     pc_rect: [978, 795, 1245, 865]
     text: 下一步
+  - area_name: 硬币结算-确认按钮
+    pc_rect: [815, 700, 1110, 765]
+    text: 确认

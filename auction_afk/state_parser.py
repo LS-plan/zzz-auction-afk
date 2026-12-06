@@ -37,6 +37,7 @@ class CommandType(str, Enum):
     CONFIRM_SETTLEMENT_NEXT = "confirm_settlement_next"
     CONFIRM_REWARD_SELECT_NEXT = "confirm_reward_select_next"
     CONFIRM_REWARD_MODAL = "confirm_reward_modal"
+    CONFIRM_COIN_REWARD = "confirm_coin_reward"
     FAIL_STOP = "fail_stop"
 
 
@@ -62,12 +63,15 @@ class ShopClueCard:
 
 @dataclass(frozen=True)
 class FinalBidSnapshot:
-    """终局出价阶段从右侧面板 OCR 提取的报价快照。"""
+    """终局出价阶段从右侧面板 OCR 提取的报价快照（含各席位报价与卡芙卡动向）。"""
 
     highest_bid: int
     my_bid: int
     is_leading: bool
     bid_chances_left: int | None
+    seat_bids: tuple[tuple[int, int], ...] = ()
+    kafka_seat: int | None = None
+    kafka_has_bid: bool = False
 
 
 @dataclass(frozen=True)
@@ -494,7 +498,15 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
         if any(k in joined for k in ("未购买", "放弃", "跳过", "线索", "继续")):
             return "CLUE_CONFIRM_MODAL", round_num
 
-    # 2. 战利品选物与结算
+    # 2. 结算硬币获得弹窗 / 战利品选物 / 结算
+    if (
+        "竞拍硬币" in joined
+        and "取消" not in joined
+        and "放入研究站仓库" not in joined
+        and "未选择的物品" not in joined
+        and any(k in joined for k in ("获得", "确认"))
+    ):
+        return "COIN_REWARD_POPUP", 4
     if any(
         k in joined
         for k in (
@@ -521,7 +533,9 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
         return "MATCH_POPUP", round_num
 
     # 4. 选人弹窗
-    if "角色选择" in joined:
+    if "角色选择" in joined or (
+        "确认选择" in joined and any(n in joined for n in AGENT_OCR_NAMES.values())
+    ):
         return "CHAR_SELECT", round_num
 
     # 5. 终局出价阶段
@@ -593,6 +607,75 @@ def extract_lobby_coins(ocr_texts: list[str]) -> int | None:
     if m_slash:
         return parse_currency_value(m_slash.group(1))
     return None
+
+
+def parse_final_bid_seat_bids_from_ocr(
+    ocr_map: dict[str, Any],
+    img_w: int = 1920,
+    img_h: int = 1080,
+    arena_key: str = "upstart",
+) -> tuple[dict[int, int], list[int]]:
+    """从终局右侧 1st~4th 排行榜解析各席位（2P/3P/4P）的实时出价及按行顺序的 4 行出价。"""
+    if not ocr_map or img_w <= 0 or img_h <= 0:
+        return {}, []
+    sx, sy = 1920.0 / float(img_w), 1080.0 / float(img_h)
+    max_sane = 1_500_000 if arena_key == "public" else 50_000_000
+
+    seat_badges: list[tuple[int, float]] = []
+    bid_nums: list[tuple[int, float]] = []
+
+    for text, mrl in ocr_map.items():
+        clean = str(text).strip()
+        if not clean:
+            continue
+        results = getattr(mrl, "results", None)
+        if not results:
+            max_r = getattr(mrl, "max", None)
+            results = [max_r] if max_r is not None else []
+        for res in results:
+            c = getattr(res, "center", None)
+            if c is None:
+                continue
+            cx, cy = float(c.x) * sx, float(c.y) * sy
+            # 排行榜位于 x=[1150..1830], y=[215..705]
+            if not (1150.0 <= cx <= 1835.0 and 215.0 <= cy <= 705.0):
+                continue
+            m_seat = re.fullmatch(r"([2-4])\s*[pP]", clean)
+            if m_seat and cx >= 1580.0:
+                seat_badges.append((int(m_seat.group(1)), cy))
+                continue
+            if cx <= 1650.0 and not clean.startswith(("+", "-")):
+                num_s = re.sub(r"^[^0-9]+", "", clean)
+                if re.fullmatch(r"[\d,\.\s]+[kKmM万]?", num_s):
+                    val = parse_currency_value(num_s)
+                    if val is not None and (val == 0 or (30_000 <= val <= max_sane and val % 10_000 == 0)):
+                        bid_nums.append((val, cy))
+
+    seat_bids: dict[int, int] = {}
+    for seat, sy_badge in seat_badges:
+        best_val = 0
+        best_dist = 48.0
+        for val, sy_num in bid_nums:
+            dist = abs(sy_num - sy_badge)
+            if dist < best_dist:
+                best_dist = dist
+                best_val = val
+        seat_bids[seat] = best_val
+
+    # 按 4 行固定中心 y=[274, 398, 522, 646] 映射行出价（用于中途进局排行榜头像兜底识别卡芙卡）
+    row_centers = (274.0, 398.0, 522.0, 646.0)
+    row_bids: list[int] = []
+    for rc in row_centers:
+        best_val = 0
+        best_dist = 50.0
+        for val, sy_num in bid_nums:
+            dist = abs(sy_num - rc)
+            if dist < best_dist:
+                best_dist = dist
+                best_val = val
+        row_bids.append(best_val)
+
+    return seat_bids, row_bids
 
 
 def parse_final_bid_snapshot(
@@ -868,11 +951,17 @@ def plan_next_instruction(
         )
 
     if obs.phase == "CLUE_BUY":
-        if obs.player1_ready or clue_already_skipped or not obs.continue_btn_enabled:
+        if obs.player1_ready:
             return ActionInstruction(
                 command=CommandType.WAIT,
-                wait_seconds=1.2,
-                reason=f"第{obs.round_num or '?'}回合已完成准备（1P绿勾/继续已灰），静默等待其他玩家",
+                wait_seconds=1.1,
+                reason=f"第{obs.round_num or '?'}回合我方头像已打勾，等待其他玩家确认中",
+            )
+        if clue_already_skipped or not obs.continue_btn_enabled:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                wait_seconds=1.1,
+                reason=f"第{obs.round_num or '?'}回合已完成准备（继续已灰），等待其他玩家确认中",
             )
 
         # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI 决策购买最优线索卡
@@ -881,20 +970,25 @@ def plan_next_instruction(
             and enable_clue_buy_ai
             and not obs.bought_clue_this_round
             and not clue_already_bought
-            and isinstance(obs.predictor_decision, dict)
-            and obs.predictor_decision.get("ready")
         ):
-            cb = obs.predictor_decision.get("clue_buy") or {}
-            slot = int(cb.get("slot") or 0)
-            if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
+            if isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
+                cb = obs.predictor_decision.get("clue_buy") or {}
+                slot = int(cb.get("slot") or 0)
+                if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
+                    return ActionInstruction(
+                        command=CommandType.BUY_CLUE_SLOT,
+                        slot=slot,
+                        target_text="购买",
+                        target_area=f"局内-线索卡位{slot}购买",
+                        wait_seconds=0.85,
+                        cooldown_seconds=1.2,
+                        reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
+                    )
+            elif obs.countdown_sec is None or obs.countdown_sec >= 5:
                 return ActionInstruction(
-                    command=CommandType.BUY_CLUE_SLOT,
-                    slot=slot,
-                    target_text="购买",
-                    target_area=f"局内-线索卡位{slot}购买",
-                    wait_seconds=1.0,
-                    cooldown_seconds=1.5,
-                    reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
+                    command=CommandType.WAIT,
+                    wait_seconds=0.6,
+                    reason=f"第{obs.round_num or '?'}回合等待预测器完成线索评估（暂不跳过）",
                 )
 
         skip_note = (
@@ -1030,14 +1124,32 @@ def plan_next_instruction(
             )
 
         if next_bid <= dyn_cap:
+            # 策略优先级：先确保赚钱（next_bid <= dyn_cap）；倒计时 >= 5s 时若场上有卡芙卡且卡芙卡尚未出价，
+            # 遵循「卡妈不动我不动」暂不出价；卡芙卡一旦出价或倒计时进入 5s 内，立即按收益/追拍果断跟进（不等最后一秒）
+            in_final_5s = obs.countdown_sec is not None and obs.countdown_sec < 5
+            if (not in_final_5s) and snap.kafka_seat is not None and not snap.kafka_has_bid:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=dyn_cap,
+                    wait_seconds=0.8,
+                    reason=(
+                        f"{bid_expr} ≤ 收手阈值 {dyn_cap:,}，但卡芙卡({snap.kafka_seat}P)尚未出价且余{obs.countdown_sec or '≥5'}s，"
+                        "卡妈不动我不动（卡妈动或进5秒内立即按收益跟进）"
+                    ),
+                )
+            kafka_tag = (
+                f"[卡妈{snap.kafka_seat}P已动·跟进]"
+                if (not in_final_5s and snap.kafka_seat is not None and snap.kafka_has_bid)
+                else ("[5秒内纯按收益追拍]" if in_final_5s else "")
+            )
             return ActionInstruction(
                 command=CommandType.SUBMIT_MIN_BID,
                 target_text="最低出价",
                 target_area="终局-最低出价按钮",
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.2,
-                cooldown_seconds=1.8,
-                reason=f"{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），执行最低出价+确认",
+                wait_seconds=1.0,
+                cooldown_seconds=1.5,
+                reason=f"{kafka_tag}{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），执行最低出价+确认",
             )
 
         return ActionInstruction(
@@ -1045,6 +1157,15 @@ def plan_next_instruction(
             dynamic_bid_cap=dyn_cap,
             wait_seconds=1.3,
             reason=f"{bid_expr} > 收手阈值 {dyn_cap:,}（{cap_note}），不再加价坐等吃25%分红",
+        )
+
+    if obs.phase == "COIN_REWARD_POPUP":
+        return ActionInstruction(
+            command=CommandType.CONFIRM_COIN_REWARD,
+            target_text="确认",
+            target_area="硬币结算-确认按钮",
+            wait_seconds=1.1,
+            reason="结算硬币获得弹窗：点击「确认」返回大厅",
         )
 
     if obs.phase == "REWARD_CONFIRM_MODAL":

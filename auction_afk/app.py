@@ -30,6 +30,7 @@ from .state_parser import (
     detect_phase_and_round,
     extract_lobby_coins,
     parse_countdown_seconds,
+    parse_final_bid_seat_bids_from_ocr,
     parse_final_bid_snapshot,
     parse_private_clue_cards_from_ocr,
     parse_ref_range_from_header,
@@ -43,6 +44,8 @@ from .vision_scanner import (
     ROI_HEADER_REF,
     ROI_RIGHT_PANEL,
     FrameDiffGate,
+    detect_kafka_opponent_seat,
+    detect_kafka_row_in_final_leaderboard,
     is_auction_slot_leading,
     is_continue_btn_enabled,
     is_player1_ready_clue,
@@ -86,7 +89,9 @@ class AuctionAfkApp(ZApplication):
         self._started_logged: bool = False
         self.completed_matches: int = 0
         self.agent_switch_done: bool = False
+        self.agent_switch_attempts: int = 0
         self.early_bid_triggered: bool = False
+        self.match_kafka_seat: int | None = None
         self.match_click_ts: float = 0.0
         self.match_ready_clicked: bool = False
         self.saw_match_popup: bool = False
@@ -95,14 +100,19 @@ class AuctionAfkApp(ZApplication):
         self.last_auction_bid_ts: float = 0.0
         self.auction_cooldown_sec: float = 0.0
         self.last_clue_skip_ts: float = 0.0
+        self.last_clue_buy_ts: float = 0.0
         self.clue_skipped_rounds: set[int] = set()
         self.clue_buy_attempts: dict[int, int] = {}
+        self.clue_wait_key: tuple[str, int] | None = None
+        self.clue_wait_entered_ts: float = 0.0
+        self.clue_wait_continue_clicked_key: tuple[str, int] | None = None
         self.settlement_recorded_for_match: bool = False
         self.match_ref_min: int = 0
         self.match_ref_max: int = 0
         self.match_max_observed_bid: int = 0
         self.unknown_streak: int = 0
         self.nav_non_world_streak: int = 0
+        self.nav_esc_steps: int = 0
         self._last_hud_log_ts: float = 0.0
         self._last_hud_msg: str = ""
         self._last_phase_logged: tuple[str, int] = ("", -1)
@@ -120,6 +130,7 @@ class AuctionAfkApp(ZApplication):
         """新开一局或退回大厅时清理单局状态，避免跨局串数据。"""
         self.settlement_recorded_for_match = False
         self.early_bid_triggered = False
+        self.match_kafka_seat = None
         self.match_ready_clicked = False
         self.saw_match_popup = False
         self.match_ref_min = 0
@@ -130,8 +141,12 @@ class AuctionAfkApp(ZApplication):
         self.last_auction_bid_ts = 0.0
         self.auction_cooldown_sec = 0.0
         self.last_clue_skip_ts = 0.0
+        self.last_clue_buy_ts = 0.0
         self.clue_skipped_rounds.clear()
         self.clue_buy_attempts.clear()
+        self.clue_wait_key = None
+        self.clue_wait_entered_ts = 0.0
+        self.clue_wait_continue_clicked_key = None
         self._frame_gate.reset()
         self._decision_gate.reset()
         self._idle_skip_streak = 0
@@ -241,7 +256,7 @@ class AuctionAfkApp(ZApplication):
                             return Point(px, py)
         return None
 
-    def _click_area_smart(self, area_name: str) -> bool:
+    def _click_area_smart(self, area_name: str, *, press_time: float = 0.10) -> bool:
         """按画面配置区域中心执行自适应点击。"""
         area = self.ctx.screen_loader.get_area("拍卖挂机-主流程画面", area_name)
         if area is None:
@@ -251,6 +266,7 @@ class AuctionAfkApp(ZApplication):
             self.ctx,
             area.center,
             prefer_bg_virtual=self.config.enable_bg_virtual_click,
+            press_time=press_time,
             target_label=f"area:{area_name}",
         )
 
@@ -261,6 +277,7 @@ class AuctionAfkApp(ZApplication):
         *,
         reuse_ocr_map: dict | None = None,
         rect_1080: tuple[int, int, int, int] | None = None,
+        press_time: float = 0.10,
     ) -> bool:
         """优先按 OCR 精确定位目标文本，失败时回退至标定区域。"""
         ocr_map = reuse_ocr_map if reuse_ocr_map is not None else self._ocr_roi(None)[1]
@@ -273,10 +290,11 @@ class AuctionAfkApp(ZApplication):
                 self.ctx,
                 pt,
                 prefer_bg_virtual=self.config.enable_bg_virtual_click,
+                press_time=press_time,
                 target_label=f"ocr:{'/'.join(keywords[:2])}",
             )
         if fallback_area:
-            return self._click_area_smart(fallback_area)
+            return self._click_area_smart(fallback_area, press_time=press_time)
         log.warning(f"[拍卖挂机][CLICK] OCR 未找到关键词 {keywords} 且无回退区域")
         return False
 
@@ -346,7 +364,7 @@ class AuctionAfkApp(ZApplication):
             )
             return FrameObservation(phase=phase, round_num=4, settlement=st)
 
-        if phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             self._log_phase_change(phase, 4, full_texts)
             return FrameObservation(phase=phase, round_num=4)
 
@@ -377,6 +395,11 @@ class AuctionAfkApp(ZApplication):
             board_stats = quick_scan_board_hsv(self.last_screenshot)
             p1_ready = is_player1_ready_clue(self.last_screenshot)
             cont_enabled = is_continue_btn_enabled(self.last_screenshot)
+            if phase in ("CLUE_BUY", "CLUE_WAIT", "CLUE_AUCTION", "EARLY_BID_CLUES") and self.match_kafka_seat is None:
+                k_seat = detect_kafka_opponent_seat(self.last_screenshot)
+                if k_seat is not None:
+                    self.match_kafka_seat = k_seat
+                    log.info(f"[拍卖挂机][感知] 识别到对手 {k_seat}P 为卡芙卡（启用终局5秒前「卡妈不动我不动」观察）")
             joined_full = " ".join(full_texts)
             if ("抢拍阶段" in joined_full or phase == "EARLY_BID_CLUES") and not self.early_bid_triggered:
                 self.early_bid_triggered = True
@@ -420,6 +443,21 @@ class AuctionAfkApp(ZApplication):
                     right_texts or full_texts,
                     arena_key=self.config.effective_arena,
                 )
+                seat_bids, row_bids = parse_final_bid_seat_bids_from_ocr(
+                    ocr_map,
+                    img_w=img_w,
+                    img_h=img_h,
+                    arena_key=self.config.effective_arena,
+                )
+                kafka_seat = self.match_kafka_seat
+                kafka_has_bid = False
+                if kafka_seat is not None:
+                    kafka_has_bid = seat_bids.get(kafka_seat, 0) > 0
+                else:
+                    k_row = detect_kafka_row_in_final_leaderboard(self.last_screenshot)
+                    if k_row is not None:
+                        kafka_seat = 9  # 中途接管排行榜头像兜底识别到卡芙卡
+                        kafka_has_bid = (row_bids[k_row] > 0) if k_row < len(row_bids) else False
                 if raw_snap.highest_bid > self.match_max_observed_bid:
                     self.match_max_observed_bid = raw_snap.highest_bid
                 eff_highest = max(raw_snap.highest_bid, self.match_max_observed_bid)
@@ -428,6 +466,9 @@ class AuctionAfkApp(ZApplication):
                     my_bid=raw_snap.my_bid,
                     is_leading=raw_snap.is_leading,
                     bid_chances_left=raw_snap.bid_chances_left,
+                    seat_bids=tuple(sorted(seat_bids.items())),
+                    kafka_seat=kafka_seat,
+                    kafka_has_bid=kafka_has_bid,
                 )
 
             extra_diag = (
@@ -437,9 +478,14 @@ class AuctionAfkApp(ZApplication):
                 f"已购={bought_clue} 1P绿勾={p1_ready} 继续亮={cont_enabled}"
             )
             if final_snap is not None:
+                k_diag = (
+                    f" 卡妈={final_snap.kafka_seat}P({'已动' if final_snap.kafka_has_bid else '未动'})"
+                    if final_snap.kafka_seat is not None
+                    else ""
+                )
                 extra_diag += (
                     f" 最高={final_snap.highest_bid:,} 我的={final_snap.my_bid:,} "
-                    f"领先={final_snap.is_leading} 次数={final_snap.bid_chances_left}"
+                    f"领先={final_snap.is_leading} 次数={final_snap.bid_chances_left}{k_diag}"
                 )
             self._log_phase_change(phase, round_num, full_texts, extra_diag)
 
@@ -542,12 +588,24 @@ class AuctionAfkApp(ZApplication):
             agent_cn = AGENT_OCR_NAMES.get(self._effective_agent_id() or "", "当前角色")
             target = self.config.target_matches
             target_str = "无限挂机" if target <= 0 else f"{target} 局"
-            health = self._bridge.check_health() if self.config.enable_predictor_bridge else None
-            bridge_str = (
-                f"在线(图鉴{health.get('sprites_loaded', 0)}图标)"
-                if health
-                else "未检测到本地服务(将自动降级保底)"
-            )
+            if self.config.enable_predictor_bridge:
+                boot = self._bridge.ensure_backend_monitoring_and_hud(
+                    configured_dir=self.config.predictor_dir,
+                    start_if_offline=self.config.enable_auto_start_predictor,
+                    auto_monitor=True,
+                    auto_hud=True,
+                )
+                health = boot.get("health")
+                if boot.get("online"):
+                    sp_cnt = (health or {}).get("sprites_loaded", 0)
+                    auto_s = "·自动拉起" if boot.get("auto_started") else ""
+                    mon_s = "监控开" if boot.get("monitor_running") else "监控关"
+                    hud_s = "悬浮窗开" if boot.get("hud_running") else "悬浮窗关"
+                    bridge_str = f"在线{auto_s}(图鉴{sp_cnt}|{mon_s}|{hud_s})"
+                else:
+                    bridge_str = f"离线({boot.get('detail') or '自动降级保底'})"
+            else:
+                bridge_str = "已关闭联动"
             od_bg = bool(getattr(self.ctx.controller, "background_mode", False))
             self._log_sync(
                 f"启动 | 策略={self.config.strategy} | 场次={arena_cn} | 代理人={agent_cn} | "
@@ -588,7 +646,7 @@ class AuctionAfkApp(ZApplication):
         if obs.phase == "SETTLEMENT":
             self.unknown_streak = 0
             return self.round_success(status="去结算归档")
-        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             self.unknown_streak = 0
             return self.round_success(status="去战利品选物")
         if obs.phase in ("QUICK_MANUAL", "MAZE_HUB", "ACTIVITY_HUB"):
@@ -596,10 +654,15 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="去进入大厅")
 
         self.unknown_streak += 1
-        if self.config.auto_enter_from_world and self.unknown_streak >= 3:
-            self.unknown_streak = 0
-            self._log_sync("当前不在拍卖界面，转入自动导航（F2 -> 作战 -> 迷宫诡域前往 -> 拍卖大亨）", force=True)
-            return self.round_success(status="去进入大厅")
+        if self.config.auto_enter_from_world:
+            cur_scr = self.check_and_update_current_screen()
+            if cur_scr in ("大世界-普通", "大世界-勘域") or self.unknown_streak >= 2:
+                self.unknown_streak = 0
+                self._log_sync(
+                    f"画面校验({cur_scr or '未知界面'})：转入自动导航（逐步ESC回大世界 -> F2 -> 作战 -> 迷宫诡域 -> 拍卖大亨）",
+                    force=True,
+                )
+                return self.round_success(status="去进入大厅")
 
         self._log_sync("检测当前画面中，等待过渡动画结束")
         return self.round_wait(status="等待画面识别", wait=1.0)
@@ -626,8 +689,10 @@ class AuctionAfkApp(ZApplication):
             "SETTLEMENT",
             "REWARD_SELECT",
             "REWARD_CONFIRM_MODAL",
+            "COIN_REWARD_POPUP",
         ):
             self.nav_non_world_streak = 0
+            self.nav_esc_steps = 0
             return self.round_success(status="回到检测")
 
         joined = " ".join(str(k) for k in self._last_ocr_map)
@@ -691,6 +756,7 @@ class AuctionAfkApp(ZApplication):
         current_screen = self.check_and_update_current_screen()
         if current_screen in ("大世界-普通", "大世界-勘域"):
             self.nav_non_world_streak = 0
+            self.nav_esc_steps = 0
             self._log_sync(f"检测到当前位于 {current_screen}，打开快捷手册（作战 -> 迷宫诡域）", force=True)
             click_res = self.round_by_click_area("大世界", "快捷手册")
             if not click_res.is_success:
@@ -701,15 +767,36 @@ class AuctionAfkApp(ZApplication):
                 )
             return self.round_wait(status="已触发快捷手册等待展开", wait=1.8)
 
+        # 执行前校验画面：先尝试通用返回/关闭按钮，再逐步按 ESC 退回大世界，多步未回则走 BackToNormalWorld
         self.nav_non_world_streak += 1
-        if self.nav_non_world_streak >= 2:
-            self.nav_non_world_streak = 0
-            self._log_sync("当前处于其他菜单界面，先返回大世界再按 F2 进入迷宫诡域", force=True)
-            op = BackToNormalWorld(self.ctx, timeout_seconds=20)
-            op.execute()
-            return self.round_wait(status="已尝试返回大世界", wait=1.0)
+        back_res = self.round_by_find_and_click_area(self.last_screenshot, "画面-通用", "返回")
+        if back_res.is_success:
+            self._log_sync(f"当前位于 {current_screen or '其他界面'}，点击返回按钮逐步退回大世界", force=True)
+            return self.round_wait(status="点击返回退回大世界", wait=1.1)
+        close_res = self.round_by_find_and_click_area(self.last_screenshot, "画面-通用", "关闭")
+        if close_res.is_success:
+            self._log_sync(f"当前位于 {current_screen or '其他界面'}，点击关闭按钮逐步退回大世界", force=True)
+            return self.round_wait(status="点击关闭退回大世界", wait=1.1)
 
-        return self.round_wait(status="确认当前界面中", wait=1.2)
+        if self.nav_esc_steps < 4:
+            self.nav_esc_steps += 1
+            self._log_sync(
+                f"当前位于 {current_screen or '其他界面'}，执行第 {self.nav_esc_steps}/4 步 ESC 返回大世界",
+                force=True,
+            )
+            smart_tap_key(
+                self.ctx,
+                "esc",
+                prefer_bg_virtual=self.config.enable_bg_virtual_click,
+            )
+            return self.round_wait(status=f"已按ESC({self.nav_esc_steps}/4)等待回大世界", wait=1.2)
+
+        self.nav_esc_steps = 0
+        self.nav_non_world_streak = 0
+        self._log_sync("连续 ESC 尚未回到大世界，调用原生 BackToNormalWorld 兜底返回大世界", force=True)
+        op = BackToNormalWorld(self.ctx, timeout_seconds=20)
+        op.execute()
+        return self.round_wait(status="已尝试返回大世界", wait=1.0)
 
     # ------------------------------------------------------------------
     # 节点 3：大厅选场匹配（匹配前先检查右侧头像并按需切换代理人）
@@ -730,12 +817,21 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="去选择代理人")
         if obs.phase == "MATCH_POPUP":
             return self.round_success(status="进入匹配等待")
-        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             return self.round_success(status="去战利品选物")
         if obs.phase != "LOBBY":
             return self.round_success(status="回到检测")
 
         self._reset_match_state()
+        target_agent = self._effective_agent_id()
+        if target_agent and obs.lobby_equipped_agent == target_agent:
+            self.agent_switch_done = True
+            self.agent_switch_attempts = 0
+        elif target_agent and self.agent_switch_attempts >= 3:
+            self.agent_switch_done = True
+            log.warning(
+                f"[拍卖挂机] 代理人切换已重试 {self.agent_switch_attempts} 次（当前识别={obs.lobby_equipped_agent}，目标={target_agent}），继续匹配"
+            )
         inst = plan_next_instruction(
             obs=obs,
             strategy=self.config.strategy,
@@ -753,8 +849,8 @@ class AuctionAfkApp(ZApplication):
 
         if inst.command == CommandType.OPEN_AGENT_SELECT:
             self._log_sync(f"[指令] {inst.reason}", force=True)
-            self._click_area_smart(inst.target_area)
-            return self.round_success(status="去选择代理人", wait=1.2)
+            self._click_area_smart(inst.target_area, press_time=0.12)
+            return self.round_success(status="去选择代理人", wait=1.3)
 
         arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, "新贵场")
         self._log_sync(f"[指令] {inst.reason}（已完成 {self.completed_matches} 局）", force=True)
@@ -772,7 +868,7 @@ class AuctionAfkApp(ZApplication):
         return self.round_retry(status="未成功点击匹配按钮", wait=1.0)
 
     # ------------------------------------------------------------------
-    # 节点 4：选择代理人（位于大厅匹配之前，点右侧头像切换角色后返回大厅）
+    # 节点 4：选择代理人（位于大厅匹配之前，点右侧头像切换角色后返回大厅校验）
     # ------------------------------------------------------------------
     @node_from(from_name="检测当前画面", status="去选择代理人")
     @node_from(from_name="大厅选场匹配", status="去选择代理人")
@@ -780,7 +876,10 @@ class AuctionAfkApp(ZApplication):
     def select_agent(self) -> OperationRoundResult:
         obs = self._observe_frame()
         if obs.phase == "LOBBY":
-            self.agent_switch_done = True
+            # 返回大厅后由 lobby_select_and_match 校验右侧徽章是否已切为目标代理人
+            target_agent = self._effective_agent_id()
+            if not target_agent or obs.lobby_equipped_agent == target_agent:
+                self.agent_switch_done = True
             return self.round_success(status="返回大厅")
         if obs.phase != "CHAR_SELECT":
             return self.round_success(status="回到检测")
@@ -797,11 +896,15 @@ class AuctionAfkApp(ZApplication):
         )
         self._log_sync(f"[指令] {inst.reason}", force=True)
         if inst.target_text:
-            if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map):
-                time.sleep(0.35)
-        self._click_ocr_or_area(("确认选择", "确定", "确认", "锁定"), fallback_area="选人-确定按钮")
-        self.agent_switch_done = True
-        return self.round_wait(status="已确认代理人等待返回大厅", wait=1.4)
+            if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map, press_time=0.12):
+                time.sleep(0.40)
+        self._click_ocr_or_area(
+            ("确认选择", "确定", "确认", "装备", "锁定"),
+            fallback_area="选人-确定按钮",
+            press_time=0.12,
+        )
+        self.agent_switch_attempts += 1
+        return self.round_wait(status="已确认代理人等待返回大厅校验", wait=1.4)
 
     # ------------------------------------------------------------------
     # 节点 5：等待匹配准备（点击「准备」；全员准备后直接进入第1回合线索购买）
@@ -940,8 +1043,17 @@ class AuctionAfkApp(ZApplication):
         )
 
         if inst.command == CommandType.BUY_CLUE_SLOT:
+            slot_btn_rects = {
+                1: (1540, 365, 1820, 460),
+                2: (1540, 585, 1820, 680),
+                3: (1540, 800, 1820, 895),
+            }
+            attempts = self.clue_buy_attempts.get(rd_key, 0)
+            # 若首次点击后尚未检测到「本轮已购1/1」，允许在 1.2s 后自动补点一次（最多 2 次）
+            if attempts > 0 and (time.monotonic() - self.last_clue_buy_ts < 1.2):
+                return self.round_wait(status="等待购买状态刷新", wait=0.55)
             gate_status, held_sec = self._decision_gate.evaluate(
-                ("CLUE_BUY", rd_key, inst.slot),
+                ("CLUE_BUY", rd_key, inst.slot, attempts),
                 obs.countdown_sec,
                 time.monotonic(),
             )
@@ -950,24 +1062,49 @@ class AuctionAfkApp(ZApplication):
             if gate_status in ("holding_first", "holding"):
                 return self.round_wait(status="买线索指令稳态确认中", wait=0.55)
             dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
-            self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
-            ok = self._click_area_smart(inst.target_area)
-            if ok and rd_key > 0:
-                self.clue_buy_attempts[rd_key] = self.clue_buy_attempts.get(rd_key, 0) + 1
+            retry_tag = f"[补点#{attempts + 1}]" if attempts > 0 else ""
+            self._log_sync(f"[指令]({dwell_tag}){retry_tag} {inst.reason}", force=True)
+            ok = self._click_ocr_or_area(
+                ("购买",),
+                fallback_area=inst.target_area,
+                reuse_ocr_map=self._last_ocr_map,
+                rect_1080=slot_btn_rects.get(inst.slot),
+                press_time=0.14,
+            )
+            if ok:
+                self.last_clue_buy_ts = time.monotonic()
+                if rd_key > 0:
+                    self.clue_buy_attempts[rd_key] = attempts + 1
             self._frame_gate.reset()
             return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
 
-        self._decision_gate.clear_pending()
-
         if inst.command == CommandType.CONFIRM_CLUE_SKIP:
+            self._decision_gate.clear_pending()
             self._log_sync(f"[指令] {inst.reason}", force=True)
-            self._click_ocr_or_area(("确认", "确定"), reuse_ocr_map=self._last_ocr_map)
+            self._click_ocr_or_area(("确认", "确定"), reuse_ocr_map=self._last_ocr_map, press_time=0.12)
             if obs.round_num > 0:
                 self.clue_skipped_rounds.add(obs.round_num)
             self.last_clue_skip_ts = time.monotonic()
             return self.round_wait(status="已确认放弃线索", wait=1.2)
 
         if inst.command == CommandType.SKIP_CLUE_STAGE:
+            # 尚未购入线索且开启买线索 AI 时，跳过「继续」也做稳态确认，防止首帧预测未稳就提前跳过
+            if (
+                want_decision
+                and not obs.bought_clue_this_round
+                and not already_bought
+            ):
+                skip_st, _ = self._decision_gate.evaluate(
+                    ("CLUE_SKIP", rd_key),
+                    obs.countdown_sec,
+                    time.monotonic(),
+                )
+                if skip_st == "already_executed":
+                    return self.round_wait(status="等待其他玩家确认中", wait=0.9)
+                if skip_st in ("holding_first", "holding"):
+                    return self.round_wait(status="线索评估稳态确认中", wait=0.55)
+            else:
+                self._decision_gate.clear_pending()
             self._log_sync(
                 f"[指令] {inst.reason} | ref_min={obs.ref_min:,}",
                 force=True,
@@ -976,6 +1113,8 @@ class AuctionAfkApp(ZApplication):
                 ("继续",),
                 fallback_area=inst.target_area,
                 reuse_ocr_map=self._last_ocr_map,
+                rect_1080=(1480, 940, 1835, 1055),
+                press_time=0.13,
             )
             if ok:
                 if obs.round_num > 0:
@@ -983,11 +1122,13 @@ class AuctionAfkApp(ZApplication):
                 self.last_clue_skip_ts = time.monotonic()
             return self.round_wait(status=f"第{obs.round_num or '?'}回合已点击继续", wait=1.1)
 
+        self._decision_gate.clear_pending()
         self._log_sync(f"{inst.reason} | ref_min={obs.ref_min:,}")
-        return self.round_wait(status="线索购买已就绪等待", wait=1.1)
+        wait_status = "等待其他玩家确认中" if obs.player1_ready else "线索购买已就绪等待"
+        return self.round_wait(status=wait_status, wait=1.0)
 
     # ------------------------------------------------------------------
-    # 节点 7：公共线索等待（独立节点，保证顶部阶段显示为「公共线索等待」）
+    # 节点 7：公共线索等待（检测左侧 1P 头像绿勾；未打勾且「继续」可点时先让预测器读完再点继续）
     # ------------------------------------------------------------------
     @node_from(from_name="检测当前画面", status="去公共线索等待")
     @node_from(from_name="线索购买决策", status="进入公共线索")
@@ -1004,17 +1145,48 @@ class AuctionAfkApp(ZApplication):
         if obs.phase not in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="回到检测")
 
+        cur_key = (obs.phase, obs.round_num)
+        if cur_key != self.clue_wait_key:
+            self.clue_wait_key = cur_key
+            self.clue_wait_entered_ts = time.monotonic()
+
+        # 左侧 1P 头像已打绿勾 -> 状态明确为「等待其他玩家确认中」
+        if obs.player1_ready:
+            self._log_sync(f"第{obs.round_num or '?'}回合我方头像已打勾，等待其他玩家确认中")
+            return self.round_wait(status="等待其他玩家确认中", wait=1.0)
+
+        # 右下「继续」按钮可点击（如公共线索已发/抢拍获赠私密线索已展示）：留 1.5s 给预测器读取线索后点一次继续
+        joined_ocr = " ".join(str(k) for k in self._last_ocr_map)
+        has_continue = ("继续" in joined_ocr) and obs.continue_btn_enabled
+        if (
+            has_continue
+            and self.clue_wait_continue_clicked_key != cur_key
+            and (time.monotonic() - self.clue_wait_entered_ts >= 1.5)
+        ):
+            phase_cn = "抢拍获赠私密线索" if obs.phase == "EARLY_BID_CLUES" else "公共线索"
+            self._log_sync(f"[指令] 第{obs.round_num or '?'}{phase_cn}已读取，点击「继续」确认", force=True)
+            ok = self._click_ocr_or_area(
+                ("继续",),
+                fallback_area="局内-右下继续按钮",
+                reuse_ocr_map=self._last_ocr_map,
+                rect_1080=(1480, 940, 1835, 1055),
+                press_time=0.13,
+            )
+            if ok:
+                self.clue_wait_continue_clicked_key = cur_key
+            return self.round_wait(status="已点击继续，等待其他玩家确认中", wait=1.0)
+
         if obs.phase == "EARLY_BID_CLUES":
             preview = " | ".join(obs.awarded_private_clues[:3]) if obs.awarded_private_clues else "识别中"
             self._log_sync(
                 f"第{obs.round_num or '?'}回合抢拍获赠私密线索（已透传截屏与线索给预测器）| {preview}"
             )
-            return self.round_wait(status=f"第{obs.round_num or '?'}回合抢拍私密线索公示", wait=1.0)
+            return self.round_wait(status=f"第{obs.round_num or '?'}回合抢拍私密线索公示", wait=0.9)
 
         self._log_sync(
             f"第{obs.round_num or '?'}回合公共线索/公示阶段（已透传截屏给预测器）| ref_min={obs.ref_min:,}"
         )
-        return self.round_wait(status=f"第{obs.round_num or '?'}回合公共线索等待", wait=1.0)
+        return self.round_wait(status=f"第{obs.round_num or '?'}回合公共线索等待", wait=0.9)
 
     # ------------------------------------------------------------------
     # 节点 8：线索抢拍决策（线索拍卖/抢拍阶段：按预测器安全上限理性抢拍）
@@ -1100,7 +1272,7 @@ class AuctionAfkApp(ZApplication):
 
         if obs.phase == "SETTLEMENT":
             return self.round_success(status="进入结算")
-        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             return self.round_success(status="去战利品选物")
         if obs.phase != "FINAL_BID":
             return self.round_success(status="回到检测")
@@ -1158,7 +1330,7 @@ class AuctionAfkApp(ZApplication):
     @operation_node(name="结算归档返回", node_max_retry_times=40)
     def settlement_and_return(self) -> OperationRoundResult:
         obs = self._observe_frame()
-        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if obs.phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             return self.round_success(status="去战利品选物")
         if obs.phase == "LOBBY":
             if self._check_target_reached():
@@ -1227,7 +1399,7 @@ class AuctionAfkApp(ZApplication):
             if self._check_target_reached():
                 return self.round_success(status="达到目标局数")
             return self.round_success(status="返回大厅")
-        if obs.phase not in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL"):
+        if obs.phase not in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
             if self._check_target_reached():
                 return self.round_success(status="达到目标局数")
             return self.round_success(status="回到检测")
@@ -1244,10 +1416,21 @@ class AuctionAfkApp(ZApplication):
         )
         self._log_sync(f"[指令] {inst.reason}", force=True)
 
+        if inst.command == CommandType.CONFIRM_COIN_REWARD:
+            self._click_ocr_or_area(
+                ("确认", "确定"),
+                fallback_area="硬币结算-确认按钮",
+                reuse_ocr_map=self._last_ocr_map,
+                rect_1080=(790, 680, 1140, 790),
+                press_time=0.13,
+            )
+            return self.round_wait(status="确认领取竞拍硬币", wait=1.2)
+
         if inst.command == CommandType.CONFIRM_REWARD_MODAL:
             self._click_ocr_or_area(
                 ("确认", "确定"),
                 reuse_ocr_map=self._last_ocr_map,
+                press_time=0.12,
             )
             return self.round_wait(status="确认转化竞拍硬币", wait=1.2)
 

@@ -12,9 +12,15 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -55,6 +61,9 @@ class PredictorBridgeClient:
             self.base_url = cleaned
             self.url = f"{cleaned}/api/bridge/onedragon"
         self.health_url = f"{self.base_url}/api/bridge/health"
+        self.state_url = f"{self.base_url}/api/state"
+        self.capture_start_url = f"{self.base_url}/api/capture/start"
+        self.hud_launch_url = f"{self.base_url}/api/hud/launch"
         self.min_interval_sec = min_interval_sec
         self.last_trust_demand_pct: float = 35.0
         self.last_decision: dict[str, Any] | None = None
@@ -62,6 +71,155 @@ class PredictorBridgeClient:
         self.is_online: bool = False
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
+        self._spawned_proc: subprocess.Popen[Any] | None = None
+
+    def _discover_predictor_dir(self, configured_dir: str = "") -> Path | None:
+        """定位本地 zzz-auction-predictor 项目根目录。"""
+        candidates: list[Path] = []
+        if configured_dir:
+            candidates.append(Path(configured_dir))
+        env_dir = os.environ.get("ZZZ_AUCTION_PREDICTOR_DIR", "").strip()
+        if env_dir:
+            candidates.append(Path(env_dir))
+        candidates.extend(
+            [
+                Path(r"D:\Downloads\QQ Downloads\zzz-auction-predictor\zzz-auction-predictor"),
+                Path(r"D:\Downloads\QQ Downloads\zzz-auction-predictor"),
+                Path.home() / "Downloads" / "zzz-auction-predictor",
+                Path.home() / "zzz-auction-predictor",
+            ]
+        )
+        for cand in candidates:
+            if (cand / "src" / "zzz_auction" / "cli.py").is_file():
+                return cand
+            nested = cand / "zzz-auction-predictor"
+            if (nested / "src" / "zzz_auction" / "cli.py").is_file():
+                return nested
+        return None
+
+    def _post_json(self, url: str, payload: dict[str, Any] | None = None, timeout_sec: float = 1.5) -> dict[str, Any] | None:
+        try:
+            body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(raw) if raw else {}
+        except Exception:
+            return None
+
+    def _get_json(self, url: str, timeout_sec: float = 1.2) -> dict[str, Any] | None:
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(raw) if raw else {}
+        except Exception:
+            return None
+
+    def ensure_backend_monitoring_and_hud(
+        self,
+        *,
+        configured_dir: str = "",
+        start_if_offline: bool = True,
+        auto_monitor: bool = True,
+        auto_hud: bool = True,
+        startup_wait_sec: float = 12.0,
+    ) -> dict[str, Any]:
+        """启动前自动确保：1) 后端在线（离线则静默无弹窗拉起）；2) 监控已开启；3) 默认悬浮窗已打开。"""
+        health = self.check_health(timeout_sec=0.35)
+        auto_started = False
+        detail = ""
+
+        if health is None and start_if_offline:
+            pred_dir = self._discover_predictor_dir(configured_dir)
+            if pred_dir is not None:
+                parsed = urllib.parse.urlparse(self.base_url)
+                port = parsed.port or 8765
+                venv_py = pred_dir / ".venv" / "Scripts" / "python.exe"
+                if venv_py.is_file():
+                    cmd = [
+                        str(venv_py),
+                        "-m",
+                        "zzz_auction.cli",
+                        "--host",
+                        "0.0.0.0",
+                        "--port",
+                        str(port),
+                        "--no-browser",
+                    ]
+                else:
+                    uv_bin = shutil.which("uv") or "uv"
+                    cmd = [
+                        uv_bin,
+                        "run",
+                        "zzz-auction",
+                        "--host",
+                        "0.0.0.0",
+                        "--port",
+                        str(port),
+                        "--no-browser",
+                    ]
+                kwargs: dict[str, Any] = {
+                    "cwd": str(pred_dir),
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "stdin": subprocess.DEVNULL,
+                }
+                if sys.platform == "win32":
+                    # 允许后台控制台进程运行，但不弹出/不抢占前台窗口
+                    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                    kwargs["creationflags"] = create_no_window | detached
+                try:
+                    self._spawned_proc = subprocess.Popen(cmd, **kwargs)
+                    auto_started = True
+                    deadline = time.monotonic() + max(2.0, float(startup_wait_sec))
+                    while time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        health = self.check_health(timeout_sec=0.4)
+                        if health is not None:
+                            break
+                    detail = f"自动拉起({pred_dir.name})" if health else f"已拉起但等待超时({pred_dir.name})"
+                except Exception as exc:
+                    detail = f"自动启动失败({exc})"
+            else:
+                detail = "未找到本地预测器目录"
+
+        monitor_running = False
+        hud_running = False
+        if health is not None:
+            st = self._get_json(self.state_url, timeout_sec=1.2) or {}
+            cap = st.get("capture") if isinstance(st, dict) else {}
+            if isinstance(cap, dict):
+                monitor_running = bool(cap.get("running", False))
+                hud_running = bool(cap.get("hud_running", False))
+            if auto_monitor and not monitor_running:
+                res = self._post_json(
+                    self.capture_start_url,
+                    {"monitor_index": 1, "interval_sec": 0.6},
+                    timeout_sec=2.0,
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    monitor_running = bool(res.get("running", True))
+                    hud_running = bool(res.get("hud_running", hud_running))
+            if auto_hud and not hud_running:
+                res_hud = self._post_json(self.hud_launch_url, {}, timeout_sec=2.0)
+                if isinstance(res_hud, dict):
+                    hud_running = bool(res_hud.get("running", res_hud.get("ok", False)))
+
+        return {
+            "online": health is not None,
+            "auto_started": auto_started,
+            "monitor_running": monitor_running,
+            "hud_running": hud_running,
+            "detail": detail,
+            "health": health,
+        }
 
     def apply_server_feedback(self, data: dict[str, Any]) -> None:
         """按 Predictor 返回的 recommended_interval_sec 动态伸缩采信推送频率（0.25s~3.0s）。"""

@@ -39,9 +39,25 @@ ROI_AUCTION_SLOT_CHECK_1080: dict[int, tuple[int, int, int, int]] = {
     3: (1675, 750, 1815, 860),
 }
 
-# 实机截图左侧 1P 头像右上角绿色对勾区域 & 右下「继续」按钮区域
-ROI_CLUE_P1_CHECK = (180, 152, 226, 196)
+# 实机截图左侧 1P 头像右上角绿色对勾区域（2P/3P/4P实测 x=[183..211], Δy=170 -> 1P y=[161..180]）& 右下「继续」按钮区域
+ROI_CLUE_P1_CHECK = (176, 152, 222, 192)
 ROI_CLUE_CONTINUE_BTN = (1505, 958, 1808, 1034)
+
+# 左侧 1P~4P 玩家头像区域（1080p，用于检测队友中是否存在卡芙卡）
+ROI_LEFT_AVATARS_1080: dict[int, tuple[int, int, int, int]] = {
+    1: (80, 155, 215, 285),
+    2: (80, 325, 215, 455),
+    3: (80, 495, 215, 625),
+    4: (80, 665, 215, 795),
+}
+
+# 终局右侧排行榜 1st~4th 头像区域（1080p，用于中途启动时兜底识别卡芙卡）
+ROI_FINAL_LEADERBOARD_AVATARS_1080: tuple[tuple[int, int, int, int], ...] = (
+    (1180, 218, 1345, 330),
+    (1180, 342, 1345, 454),
+    (1180, 466, 1345, 578),
+    (1180, 590, 1345, 702),
+)
 
 # 实机匹配成功弹窗中第 1 位玩家（自己）头像右上角绿色对勾区域
 ROI_MATCH_P1_CHECK = (605, 570, 650, 616)
@@ -80,11 +96,55 @@ def _green_check_ratio(frame_1080: np.ndarray, rect: tuple[int, int, int, int]) 
 
 
 def is_player1_ready_clue(screen_rgb: np.ndarray) -> bool:
-    """判断线索购买界面 1P（我方）是否已出现绿色准备对勾（说明已点过「继续」）。"""
+    """判断线索购买/公共线索/抢拍私密线索界面 1P（我方）左侧头像是否已出现绿色准备对勾。"""
     frame = _to_1080_rgb(screen_rgb)
     if frame is None:
         return False
     return _green_check_ratio(frame, ROI_CLUE_P1_CHECK) >= 0.05
+
+
+def _kafka_magenta_ratio(frame_1080: np.ndarray, rect: tuple[int, int, int, int]) -> float:
+    """检测头像区域内卡芙卡标志性洋红/酒红发色像素占比（实测卡芙卡 ~0.24，其他角色 <0.01）。"""
+    x0, y0, x1, y1 = rect
+    patch = frame_1080[y0:y1, x0:x1]
+    if patch.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+    h_ch = hsv[:, :, 0]
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+    mask = (h_ch >= 150) & (h_ch <= 176) & (s_ch >= 75) & (v_ch >= 70)
+    return float(mask.mean())
+
+
+def detect_kafka_opponent_seat(screen_rgb: np.ndarray) -> int | None:
+    """从左侧 2P/3P/4P 头像中识别对手卡芙卡所在席位（返回 2/3/4，不存在返回 None）。"""
+    frame = _to_1080_rgb(screen_rgb)
+    if frame is None:
+        return None
+    best_seat: int | None = None
+    best_ratio = 0.12
+    for seat in (2, 3, 4):
+        ratio = _kafka_magenta_ratio(frame, ROI_LEFT_AVATARS_1080[seat])
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_seat = seat
+    return best_seat
+
+
+def detect_kafka_row_in_final_leaderboard(screen_rgb: np.ndarray) -> int | None:
+    """兜底：直接在终局右侧 1st~4th 排行榜头像中检测卡芙卡所在行号（0~3）。"""
+    frame = _to_1080_rgb(screen_rgb)
+    if frame is None:
+        return None
+    best_idx: int | None = None
+    best_ratio = 0.10
+    for idx, rect in enumerate(ROI_FINAL_LEADERBOARD_AVATARS_1080):
+        ratio = _kafka_magenta_ratio(frame, rect)
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = idx
+    return best_idx
 
 
 def is_player1_ready_match(screen_rgb: np.ndarray) -> bool:

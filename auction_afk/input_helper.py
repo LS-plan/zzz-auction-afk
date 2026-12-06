@@ -41,10 +41,9 @@ _VK_MAP: dict[str, int] = {
 }
 
 # OneDragon 后台模式使用虚拟手柄，键盘键名需先映射为 GamepadAction 动作名
+# 注意：esc 不映射到 menu（大世界按 menu 会打开菜单），直接走 Win32 VK_ESCAPE 逐级返回
 _OD_BG_GAMEPAD_ACTION_MAP: dict[str, str] = {
     "f2": "compendium",
-    "esc": "menu",
-    "escape": "menu",
 }
 
 

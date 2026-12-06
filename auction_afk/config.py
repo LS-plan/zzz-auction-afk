@@ -237,6 +237,24 @@ class AuctionAfkConfig(ApplicationConfig):
         self.update("predictor_url", str(new_value).strip().rstrip("/"))
 
     @property
+    def enable_auto_start_predictor(self) -> bool:
+        """启动插件时若本地预测器未运行，自动静默拉起后端并开启监控与默认悬浮窗。"""
+        return bool(self.get("enable_auto_start_predictor", True))
+
+    @enable_auto_start_predictor.setter
+    def enable_auto_start_predictor(self, new_value: bool) -> None:
+        self.update("enable_auto_start_predictor", bool(new_value))
+
+    @property
+    def predictor_dir(self) -> str:
+        """可选：指定 zzz-auction-predictor 项目根目录（留空则自动探测）。"""
+        return str(self.get("predictor_dir", "")).strip()
+
+    @predictor_dir.setter
+    def predictor_dir(self, new_value: str) -> None:
+        self.update("predictor_dir", str(new_value).strip())
+
+    @property
     def effective_arena(self) -> str:
         """返回当前策略对应的实际入场场次。"""
         if self.strategy == AuctionStrategyEnum.NICOLE_PRESSURE_310W.value.value:
