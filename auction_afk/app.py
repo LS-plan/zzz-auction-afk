@@ -187,15 +187,18 @@ class AuctionAfkApp(ZApplication):
         return texts, ocr_map
 
     def _find_ocr_center(self, ocr_map: dict, keywords: tuple[str, ...]) -> Point | None:
-        """从整帧 OCR 结果中查找首个匹配关键词的中心点（自动归一到 1920x1080）。"""
+        """从整帧 OCR 结果中查找匹配关键词的中心点（精确匹配优先，自动归一到 1920x1080）。"""
         img = self.last_screenshot
         h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
         sx, sy = REF_W / float(w), REF_H / float(h)
-        for kw in keywords:
-            for text, mrl in ocr_map.items():
-                if kw in str(text) and getattr(mrl, "max", None) is not None:
-                    c = mrl.max.center
-                    return Point(int(round(c.x * sx)), int(round(c.y * sy)))
+        for exact_only in (True, False):
+            for kw in keywords:
+                for text, mrl in ocr_map.items():
+                    s = str(text).strip()
+                    matched = (s == kw) if exact_only else (kw in s)
+                    if matched and getattr(mrl, "max", None) is not None:
+                        c = mrl.max.center
+                        return Point(int(round(c.x * sx)), int(round(c.y * sy)))
         return None
 
     def _find_ocr_center_in_rect(
@@ -204,26 +207,29 @@ class AuctionAfkApp(ZApplication):
         keywords: tuple[str, ...],
         rect_1080: tuple[int, int, int, int],
     ) -> Point | None:
-        """在指定 1080p 区域内精确查找关键词中心点（避免同名按钮误点）。"""
+        """在指定 1080p 区域内精确查找关键词中心点（精确匹配优先，避免同名提示误点）。"""
         img = self.last_screenshot
         h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
         sx, sy = REF_W / float(w), REF_H / float(h)
         x0, y0, x1, y1 = rect_1080
-        for kw in keywords:
-            for text, mrl in ocr_map.items():
-                if kw not in str(text):
-                    continue
-                results = getattr(mrl, "results", None)
-                if not results:
-                    max_r = getattr(mrl, "max", None)
-                    results = [max_r] if max_r is not None else []
-                for res in results:
-                    c = getattr(res, "center", None)
-                    if c is None:
+        for exact_only in (True, False):
+            for kw in keywords:
+                for text, mrl in ocr_map.items():
+                    s = str(text).strip()
+                    matched = (s == kw) if exact_only else (kw in s)
+                    if not matched:
                         continue
-                    px, py = int(round(c.x * sx)), int(round(c.y * sy))
-                    if x0 <= px <= x1 and y0 <= py <= y1:
-                        return Point(px, py)
+                    results = getattr(mrl, "results", None)
+                    if not results:
+                        max_r = getattr(mrl, "max", None)
+                        results = [max_r] if max_r is not None else []
+                    for res in results:
+                        c = getattr(res, "center", None)
+                        if c is None:
+                            continue
+                        px, py = int(round(c.x * sx)), int(round(c.y * sy))
+                        if x0 <= px <= x1 and y0 <= py <= y1:
+                            return Point(px, py)
         return None
 
     def _click_area_smart(self, area_name: str) -> bool:
@@ -652,13 +658,15 @@ class AuctionAfkApp(ZApplication):
         current_screen = self.check_and_update_current_screen()
         if current_screen in ("大世界-普通", "大世界-勘域"):
             self.nav_non_world_streak = 0
-            self._log_sync(f"检测到当前位于 {current_screen}，按 F2 打开快捷手册（作战 -> 迷宫诡域）", force=True)
-            smart_tap_key(
-                self.ctx,
-                "f2",
-                prefer_bg_virtual=self.config.enable_bg_virtual_click,
-            )
-            return self.round_wait(status="已按F2等待快捷手册", wait=1.8)
+            self._log_sync(f"检测到当前位于 {current_screen}，打开快捷手册（作战 -> 迷宫诡域）", force=True)
+            click_res = self.round_by_click_area("大世界", "快捷手册")
+            if not click_res.is_success:
+                smart_tap_key(
+                    self.ctx,
+                    "f2",
+                    prefer_bg_virtual=self.config.enable_bg_virtual_click,
+                )
+            return self.round_wait(status="已触发快捷手册等待展开", wait=1.8)
 
         self.nav_non_world_streak += 1
         if self.nav_non_world_streak >= 2:
@@ -720,7 +728,11 @@ class AuctionAfkApp(ZApplication):
 
         self._click_ocr_or_area((arena_cn,), fallback_area=inst.target_area, reuse_ocr_map=self._last_ocr_map)
         time.sleep(0.35)
-        clicked = self._click_ocr_or_area(("匹配",), fallback_area="大厅-匹配按钮")
+        clicked = self._click_ocr_or_area(
+            ("匹配",),
+            fallback_area="大厅-匹配按钮",
+            rect_1080=(1540, 960, 1900, 1075),
+        )
         if clicked:
             self.match_click_ts = time.monotonic()
             return self.round_success(status="进入匹配等待", wait=1.2)
@@ -795,11 +807,19 @@ class AuctionAfkApp(ZApplication):
 
             if inst.command == CommandType.RESPOND_MATCH_POPUP:
                 self._log_sync(f"[指令] {inst.reason}", force=True)
-                kws = ("准备", "确认") if inst.target_text == "准备" else ("拒绝",)
+                if inst.target_text == "准备":
+                    kws = ("准备", "确认")
+                    btn_rect = (935, 720, 1300, 865)
+                    fb_area = inst.target_area or "匹配-准备按钮"
+                else:
+                    kws = ("拒绝",)
+                    btn_rect = (625, 720, 965, 865)
+                    fb_area = inst.target_area or "匹配-拒绝按钮"
                 ok = self._click_ocr_or_area(
                     kws,
-                    fallback_area=inst.target_area,
+                    fallback_area=fb_area,
                     reuse_ocr_map=self._last_ocr_map,
+                    rect_1080=btn_rect,
                 )
                 if ok:
                     if inst.target_text == "准备":

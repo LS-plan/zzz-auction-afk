@@ -40,6 +40,13 @@ _VK_MAP: dict[str, int] = {
     "enter": 0x0D,
 }
 
+# OneDragon 后台模式使用虚拟手柄，键盘键名需先映射为 GamepadAction 动作名
+_OD_BG_GAMEPAD_ACTION_MAP: dict[str, str] = {
+    "f2": "compendium",
+    "esc": "menu",
+    "escape": "menu",
+}
+
 
 def is_game_foreground(ctx: ZContext) -> bool:
     """判断游戏窗口当前是否处于系统前台。"""
@@ -188,19 +195,54 @@ def smart_tap_key(
     *,
     prefer_bg_virtual: bool = False,
 ) -> bool:
-    """前后台自适应按键。"""
+    """前后台自适应按键（兼容 OneDragon 原生后台虚拟手柄模式，避免 KeyError）。"""
     od_bg = bool(getattr(ctx.controller, "background_mode", False))
     fg = is_game_foreground(ctx)
+    key_lower = key_name.lower()
+
     if od_bg:
-        ctx.controller.btn_tap(key_name)
-        log.info(f"[拍卖挂机][KEY] mode=OD_BG key={key_name} fg={fg} ok=True")
-        return True
+        # OneDragon 后台模式启用的是虚拟手柄（Xbox/DS4），直接调用 btn_tap('f2') 会触发 KeyError
+        gamepad_action = _OD_BG_GAMEPAD_ACTION_MAP.get(key_lower)
+        action_keys = getattr(ctx.controller, "gamepad_action_keys", None) or {}
+        if gamepad_action and gamepad_action in action_keys:
+            ok = bool(ctx.controller.click(gamepad_key=gamepad_action))
+            log.info(
+                f"[拍卖挂机][KEY] mode=OD_BG_GAMEPAD key={key_name} "
+                f"action={gamepad_action} fg={fg} ok={ok}"
+            )
+            if ok:
+                return True
+        if _post_virtual_key(ctx, key_name):
+            return True
+        kb = getattr(ctx.controller, "keyboard_controller", None)
+        if kb is not None:
+            try:
+                kb.tap(key_name)
+                log.info(f"[拍卖挂机][KEY] mode=OD_BG_KB key={key_name} fg={fg} ok=True")
+                return True
+            except Exception:
+                log.warning(f"[拍卖挂机][KEY] OD_BG 键盘兜底失败 key={key_name}", exc_info=True)
+        return False
+
     if not fg:
         if prefer_bg_virtual and _post_virtual_key(ctx, key_name):
             return True
         with contextlib.suppress(Exception):
             ctx.controller.active_window()
             time.sleep(0.08)
-    ctx.controller.btn_tap(key_name)
-    log.info(f"[拍卖挂机][KEY] mode=OD_FG key={key_name} fg={is_game_foreground(ctx)} ok=True")
-    return True
+
+    try:
+        ctx.controller.btn_tap(key_name)
+        log.info(f"[拍卖挂机][KEY] mode=OD_FG key={key_name} fg={is_game_foreground(ctx)} ok=True")
+        return True
+    except KeyError:
+        # 前台模式下若用户启用了手柄控制器，btn_tap 不认键盘键名，自动回退至键盘控制器或虚拟按键
+        kb = getattr(ctx.controller, "keyboard_controller", None)
+        if kb is not None:
+            try:
+                kb.tap(key_name)
+                log.info(f"[拍卖挂机][KEY] mode=OD_FG_KB key={key_name} fg={is_game_foreground(ctx)} ok=True")
+                return True
+            except Exception:
+                log.warning(f"[拍卖挂机][KEY] OD_FG 键盘回退失败 key={key_name}", exc_info=True)
+        return _post_virtual_key(ctx, key_name)
