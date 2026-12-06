@@ -1,7 +1,7 @@
 [project]
-name = "zzzod-plugin-template"
+name = "zzz-auction-afk"
 version = "0.1.0"
-description = "Template for ZenlessZoneZero-OneDragon third-party plugins"
+description = "Auction Tycoon AFK & Reward Grinding Plugin for ZenlessZoneZero-OneDragon"
 requires-python = ">=3.11"
 readme = "README.md"
 license = { text = "MIT" }
