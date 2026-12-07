@@ -11,7 +11,8 @@
   "homepage": "https://github.com/LS-plan/zzz-auction-afk",
   "risk": [
     "automation",
-    "ocr"
+    "ocr",
+    "network"
   ],
   "compatibility": {
     "minAppVersion": "2.6.1",
