@@ -1,14 +1,13 @@
 """拍卖大亨挂机助手：高可靠前后台自适应输入控制器（附全量点击诊断日志）。
 
 关键底层事实（绝区零 Unity 引擎）：
-1. 前台模式（OneDragon 默认）：优先调用 OneDragon 标准 `ctx.controller.click(pos, press_time=0.1)`；
-   若游戏暂未在前台且未启用虚拟后台模式，则先调用 `ctx.controller.active_window()` 激活后再点，
-   彻底避免光标移动到按钮却未触发点击的问题。
-2. OneDragon 原生后台模式（`ctx.controller.background_mode=True`）：直接交由 OneDragon 原生
-   `_background_click` 执行，绝不在 `WM_LBUTTONUP` 后立刻把光标拉走（原 10ms 拉回会导致 Unity
-   在下一帧处理抬起消息时判定鼠标已移出按钮而取消点击）。
-3. 虚拟后台消息兜底（用户主动开启 `enable_bg_virtual_click` 时）：使用 `lparam=0`、按下 80ms、
-   抬起后额外保留光标 80ms 再归位，确保 Unity 60fps 主循环完整捕获按下与抬起事件。
+1. 游戏处于前台（`fg=True`）时：即使 OneDragon 开启了后台模式（`background_mode=True`），
+   也必须走真实前台点击（`_foreground_click` / `win_click`），绝不走 `PostMessage(lparam=0)`；
+   否则 Unity 会忽略后台消息，表现为光标移到按钮但无点击音效、不触发按钮。
+2. 游戏处于后台（`fg=False`）且开启后台模式或虚拟后台点击时：
+   Unity 的 UI 命中检测依赖系统光标位置（`GetCursorPos`），因此发送消息前会短暂移动光标，
+   同时携带准确客户区坐标 `lparam=(cy<<16)|cx`、`WM_MOUSEMOVE` 悬停 45ms、按压 200ms、
+   抬起后停留 80ms，并在 `finally` 中把物理光标立即归位到 `old_pos`，避免长期抢占鼠标。
 """
 
 from __future__ import annotations
@@ -171,6 +170,38 @@ def _post_virtual_key(ctx: ZContext, key_name: str, press_time: float = 0.08) ->
         return False
 
 
+def _run_foreground_click(
+    ctx: ZContext,
+    game_pos: Point,
+    *,
+    press_time: float,
+    od_bg: bool,
+    fg: bool,
+    target_label: str,
+) -> bool:
+    """执行真实前台点击（含 45ms 悬停与 40ms 抬起滞留），即使 od_bg=True 也强制走硬件前台点击。"""
+    if od_bg:
+        ensure_mouse = getattr(ctx.controller, "_ensure_mouse_mode", None)
+        if callable(ensure_mouse):
+            with contextlib.suppress(Exception):
+                ensure_mouse()
+
+    _pre_hover_target(ctx, game_pos, send_wm_move=False, settle_sec=0.045)
+    fg_click = getattr(ctx.controller, "_foreground_click", None)
+    if callable(fg_click):
+        ok = bool(fg_click(game_pos, press_time=press_time))
+    else:
+        ok = bool(ctx.controller.click(game_pos, press_time=press_time))
+    if ok:
+        time.sleep(0.04)
+    mode_tag = "OD_FG(bg_on)" if od_bg else "OD_FG"
+    log.info(
+        f"[拍卖挂机][CLICK] mode={mode_tag} target={target_label or '-'} "
+        f"pos1080=({game_pos.x},{game_pos.y}) fg={fg} press={press_time:.2f}s ok={ok}"
+    )
+    return ok
+
+
 def smart_click_point(
     ctx: ZContext,
     game_pos: Point,
@@ -179,53 +210,68 @@ def smart_click_point(
     press_time: float = 0.20,
     target_label: str = "",
 ) -> bool:
-    """高可靠前后台自适应点击：悬停 45ms -> 按压 >=180ms -> 抬起滞留 40ms，确保 Unity UI 稳定触发。"""
+    """高可靠前后台自适应点击：
+    - 游戏在前台（fg=True）：无条件走真实前台硬件点击（即使 od_bg=True），避免 Unity 忽略 PostMessage。
+    - 游戏在后台（fg=False）且开启 od_bg 或 prefer_bg_virtual：走带准确 lparam 的虚拟后台点击并在 finally 归位光标。
+    - 游戏在后台且未开启后台点击：先激活游戏窗口再执行前台点击。
+    """
     od_bg = bool(getattr(ctx.controller, "background_mode", False))
     fg = is_game_foreground(ctx)
     eff_press = max(0.18, float(press_time))
 
-    # 1. OneDragon 原生后台模式：先悬停 45ms（含 WM_MOUSEMOVE）再交由原生控制器长按点击
-    if od_bg:
-        _pre_hover_target(ctx, game_pos, send_wm_move=True, settle_sec=0.045)
-        ok = bool(ctx.controller.click(game_pos, press_time=eff_press))
-        if ok:
-            time.sleep(0.04)
-        log.info(
-            f"[拍卖挂机][CLICK] mode=OD_BG target={target_label or '-'} "
-            f"pos1080=({game_pos.x},{game_pos.y}) fg={fg} press={eff_press:.2f}s ok={ok}"
+    # 1. 游戏已在前台：直接走真实前台点击（跳过 PostMessage，100% 触发 Unity UI 与点击音效）
+    if fg:
+        return _run_foreground_click(
+            ctx,
+            game_pos,
+            press_time=eff_press,
+            od_bg=od_bg,
+            fg=True,
+            target_label=target_label,
         )
-        return ok
 
-    # 2. 游戏当前不在前台
+    # 2. 游戏在后台且允许后台点击（OneDragon 原生后台或插件虚拟后台）：
+    #    使用带准确 client lparam 的消息投递，并在 finally 立即还原物理光标位置，避免光标被长期抢走
+    if od_bg or prefer_bg_virtual:
+        if od_bg:
+            ensure_mouse = getattr(ctx.controller, "_ensure_mouse_mode", None)
+            if callable(ensure_mouse):
+                with contextlib.suppress(Exception):
+                    ensure_mouse()
+        ok = _post_virtual_click(
+            ctx,
+            game_pos,
+            press_time=eff_press,
+            target_label=target_label,
+        )
+        if ok:
+            return True
+        # 若无法走 win32 虚拟点击（例如测试桩无 hwnd），回退至控制器默认 click
+        fallback_ok = bool(ctx.controller.click(game_pos, press_time=eff_press))
+        log.info(
+            f"[拍卖挂机][CLICK] mode=OD_BG_FALLBACK target={target_label or '-'} "
+            f"pos1080=({game_pos.x},{game_pos.y}) fg=False press={eff_press:.2f}s ok={fallback_ok}"
+        )
+        return fallback_ok
+
+    # 3. 纯前台模式且游戏不在前台：先激活游戏窗口再执行标准前台点击
+    with contextlib.suppress(Exception):
+        ctx.controller.active_window()
+        time.sleep(0.08)
+    fg = is_game_foreground(ctx)
     if not fg:
-        if prefer_bg_virtual:
-            return _post_virtual_click(
-                ctx,
-                game_pos,
-                press_time=eff_press,
-                target_label=target_label,
-            )
-        # 默认前台模式：先前置激活游戏窗口再执行标准点击，避免只移动光标或点偏到其他窗口
-        with contextlib.suppress(Exception):
-            ctx.controller.active_window()
-            time.sleep(0.08)
-        fg = is_game_foreground(ctx)
-        if not fg:
-            log.warning(
-                f"[拍卖挂机][CLICK] 游戏窗口未能置前(fg=False)，尝试标准点击 "
-                f"target={target_label or '-'} pos1080=({game_pos.x},{game_pos.y})"
-            )
-
-    # 3. 前台标准点击：先移动悬停 45ms 让 Unity 触发 PointerEnter，再按下 >=180ms 抬起并滞留 40ms
-    _pre_hover_target(ctx, game_pos, send_wm_move=False, settle_sec=0.045)
-    ok = bool(ctx.controller.click(game_pos, press_time=eff_press))
-    if ok:
-        time.sleep(0.04)
-    log.info(
-        f"[拍卖挂机][CLICK] mode=OD_FG target={target_label or '-'} "
-        f"pos1080=({game_pos.x},{game_pos.y}) fg={fg} press={eff_press:.2f}s ok={ok}"
+        log.warning(
+            f"[拍卖挂机][CLICK] 游戏窗口未能置前(fg=False)，尝试标准点击 "
+            f"target={target_label or '-'} pos1080=({game_pos.x},{game_pos.y})"
+        )
+    return _run_foreground_click(
+        ctx,
+        game_pos,
+        press_time=eff_press,
+        od_bg=False,
+        fg=fg,
+        target_label=target_label,
     )
-    return ok
 
 
 def smart_tap_key(
