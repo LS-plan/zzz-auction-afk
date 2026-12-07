@@ -148,8 +148,8 @@ class AuctionAfkConfig(ApplicationConfig):
 
     @property
     def max_clue_buy_cost(self) -> int:
-        """单张个人线索购买硬预算上限（默认 10,000）。"""
-        return max(0, int(self.get("max_clue_buy_cost", 10_000)))
+        """单张个人线索购买硬预算上限（默认 0，不设硬上限，由预测器自动决策）。"""
+        return max(0, int(self.get("max_clue_buy_cost", 0)))
 
     @max_clue_buy_cost.setter
     def max_clue_buy_cost(self, new_value: int) -> None:
@@ -157,8 +157,8 @@ class AuctionAfkConfig(ApplicationConfig):
 
     @property
     def max_clue_auction_cost(self) -> int:
-        """单张线索抢拍硬预算上限（默认 25,000）。"""
-        return max(0, int(self.get("max_clue_auction_cost", 25_000)))
+        """单张线索抢拍硬预算上限（默认 0，不设硬上限，由预测器自动决策）。"""
+        return max(0, int(self.get("max_clue_auction_cost", 0)))
 
     @max_clue_auction_cost.setter
     def max_clue_auction_cost(self, new_value: int) -> None:
@@ -166,8 +166,8 @@ class AuctionAfkConfig(ApplicationConfig):
 
     @property
     def max_final_bid_cap(self) -> int:
-        """终局拍卖硬封顶保护线（新贵场默认 4,500,000，防止异常高价透支）。"""
-        return max(0, int(self.get("max_final_bid_cap", 4_500_000)))
+        """终局拍卖硬封顶保护线（默认 0，不设硬上限，由预测器动态控制）。"""
+        return max(0, int(self.get("max_final_bid_cap", 0)))
 
     @max_final_bid_cap.setter
     def max_final_bid_cap(self, new_value: int) -> None:
@@ -202,8 +202,8 @@ class AuctionAfkConfig(ApplicationConfig):
 
     @property
     def enable_bg_virtual_click(self) -> bool:
-        """非前台且未开一条龙后台模式时，尝试窗口消息虚拟点击（默认关闭，推荐走一条龙标准前台/后台点击）。"""
-        return bool(self.get("enable_bg_virtual_click", False))
+        """非前台且未开一条龙后台模式时，自动尝试窗口消息虚拟点击（默认开启）。"""
+        return bool(self.get("enable_bg_virtual_click", True))
 
     @enable_bg_virtual_click.setter
     def enable_bg_virtual_click(self, new_value: bool) -> None:

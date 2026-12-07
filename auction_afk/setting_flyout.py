@@ -32,11 +32,11 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setMaximumHeight(540)
-        scroll.setFixedWidth(560)
+        scroll.setFixedWidth(580)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         container = QWidget(scroll)
-        container.setMaximumWidth(544)
+        container.setMaximumWidth(562)
         container.setStyleSheet("background: transparent;")
         inner_layout = QVBoxLayout(container)
         inner_layout.setContentsMargins(0, 0, 12, 0)
@@ -48,7 +48,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.strategy_opt = ComboBoxSettingCard(
             icon="",
             title="游玩/挂机策略",
-            content="推荐「预测器智能联动」全自动闭环",
+            content="推荐「预测器智能联动」",
             options_enum=AuctionStrategyEnum,
             margins=self.card_margins,
         )
@@ -57,7 +57,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.arena_opt = ComboBoxSettingCard(
             icon="",
             title="目标场次",
-            content="智能联动/保底/挂机可选（默认新贵场）",
+            content="默认新贵场",
             options_enum=AuctionArenaEnum,
             margins=self.card_margins,
         )
@@ -66,7 +66,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.agent_opt = ComboBoxSettingCard(
             icon="",
             title="偏好代理人",
-            content="选人弹窗自动点选（默认叶瞬光）",
+            content="选人弹窗自动点选",
             options_enum=PreferredAgentEnum,
             margins=self.card_margins,
         )
@@ -75,7 +75,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.risk_opt = ComboBoxSettingCard(
             icon="",
             title="预测器风险偏好",
-            content="稳健用安全线，均衡取中位，积极用建议价",
+            content="稳健/均衡/积极档位",
             options_enum=PredictorRiskProfileEnum,
             margins=self.card_margins,
         )
@@ -84,7 +84,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.target_matches_opt = ComboBoxSettingCard(
             icon="",
             title="连续游玩局数",
-            content="达局数自动停止，0 为持续运行",
+            content="0 为持续运行",
             options_enum=TargetMatchCountEnum,
             margins=self.card_margins,
         )
@@ -93,7 +93,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.clue_buy_ai_opt = SwitchSettingCard(
             icon="",
             title="线索购买 AI",
-            content="按预测器净收益自动买卡或跳过",
+            content="按净收益自动买卡或跳过",
             margins=self.card_margins,
         )
         layout.addWidget(self.clue_buy_ai_opt)
@@ -101,51 +101,15 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.clue_auction_ai_opt = SwitchSettingCard(
             icon="",
             title="线索抢拍 AI",
-            content="按安全上限抢拍，领先后停止加价",
+            content="按安全上限抢拍，领先停手",
             margins=self.card_margins,
         )
         layout.addWidget(self.clue_auction_ai_opt)
 
-        self.max_clue_buy_opt = SpinBoxSettingCard(
-            icon="",
-            title="个人线索预算上限",
-            content="默认 10000，超价不买",
-            step=1_000,
-            minimum=0,
-            maximum=200_000,
-            min_width=130,
-            margins=self.card_margins,
-        )
-        layout.addWidget(self.max_clue_buy_opt)
-
-        self.max_clue_auction_opt = SpinBoxSettingCard(
-            icon="",
-            title="线索抢拍预算上限",
-            content="默认 25000，单张抢拍封顶",
-            step=2_000,
-            minimum=0,
-            maximum=500_000,
-            min_width=130,
-            margins=self.card_margins,
-        )
-        layout.addWidget(self.max_clue_auction_opt)
-
-        self.max_final_bid_opt = SpinBoxSettingCard(
-            icon="",
-            title="终局拍卖硬封顶",
-            content="默认 4500000，防止透支本金",
-            step=250_000,
-            minimum=0,
-            maximum=30_000_000,
-            min_width=130,
-            margins=self.card_margins,
-        )
-        layout.addWidget(self.max_final_bid_opt)
-
         self.public_bid_cap_opt = SpinBoxSettingCard(
             icon="",
             title="大众场收手阈值",
-            content="仅大众场20万跟拍模式生效",
+            content="仅大众场跟拍模式生效",
             step=20_000,
             minimum=0,
             maximum=10_000_000,
@@ -157,7 +121,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.ref_floor_boost_opt = SwitchSettingCard(
             icon="",
             title="公共最低价保底",
-            content="开启后收手阈值至少取参考估值下限",
+            content="收手线不低于参考下限",
             margins=self.card_margins,
         )
         layout.addWidget(self.ref_floor_boost_opt)
@@ -165,7 +129,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.auto_enter_opt = SwitchSettingCard(
             icon="",
             title="自动 F2 进拍卖大厅",
-            content="大世界自动导航进入拍卖大亨",
+            content="大世界自动导航进入",
             margins=self.card_margins,
         )
         layout.addWidget(self.auto_enter_opt)
@@ -173,7 +137,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.bg_virtual_click_opt = SwitchSettingCard(
             icon="",
             title="后台免抢焦点点击",
-            content="切后台时尝试消息投递不抢焦点",
+            content="默认开启，切后台不抢焦点",
             margins=self.card_margins,
         )
         layout.addWidget(self.bg_virtual_click_opt)
@@ -181,7 +145,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.predictor_bridge_opt = SwitchSettingCard(
             icon="",
             title="联动本地预测器 (8765)",
-            content="双向同步画面并获取线索与出价决策",
+            content="同步画面并获取实时决策",
             margins=self.card_margins,
         )
         layout.addWidget(self.predictor_bridge_opt)
@@ -189,12 +153,12 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.asset_guard_opt = SwitchSettingCard(
             icon="",
             title="妮可压分资产安全阀",
-            content="余额超出 320万~350万 时停止匹配",
+            content="超 320万~350万 自动停匹",
             margins=self.card_margins,
         )
         layout.addWidget(self.asset_guard_opt)
 
-        # 约束所有 SettingCard 文本宽度与右侧控件宽度，确保 100% 落在 560px 可视区内不被裁切
+        # 单行紧凑文本 + 合理宽度约束，避免 SettingCard 固定 70px 高度下折行被纵向裁切
         for card in (
             self.strategy_opt,
             self.arena_opt,
@@ -203,9 +167,6 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
             self.target_matches_opt,
             self.clue_buy_ai_opt,
             self.clue_auction_ai_opt,
-            self.max_clue_buy_opt,
-            self.max_clue_auction_opt,
-            self.max_final_bid_opt,
             self.public_bid_cap_opt,
             self.ref_floor_boost_opt,
             self.auto_enter_opt,
@@ -213,15 +174,15 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
             self.predictor_bridge_opt,
             self.asset_guard_opt,
         ):
-            card.setMaximumWidth(532)
+            card.setMaximumWidth(550)
             if hasattr(card, "titleLabel"):
-                card.titleLabel.setMaximumWidth(280)
+                card.titleLabel.setMaximumWidth(310)
             if hasattr(card, "contentLabel"):
-                card.contentLabel.setWordWrap(True)
-                card.contentLabel.setMaximumWidth(280)
+                card.contentLabel.setWordWrap(False)
+                card.contentLabel.setMaximumWidth(310)
             if hasattr(card, "combo_box"):
-                card.combo_box.setMinimumWidth(145)
-                card.combo_box.setMaximumWidth(195)
+                card.combo_box.setMinimumWidth(155)
+                card.combo_box.setMaximumWidth(215)
 
     def init_config(self) -> None:
         config = self.ctx.run_context.get_config(
@@ -240,11 +201,6 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.clue_auction_ai_opt.init_with_adapter(
             get_prop_adapter(config, "enable_clue_auction_ai")
         )
-        self.max_clue_buy_opt.init_with_adapter(get_prop_adapter(config, "max_clue_buy_cost"))
-        self.max_clue_auction_opt.init_with_adapter(
-            get_prop_adapter(config, "max_clue_auction_cost")
-        )
-        self.max_final_bid_opt.init_with_adapter(get_prop_adapter(config, "max_final_bid_cap"))
         self.public_bid_cap_opt.init_with_adapter(
             get_prop_adapter(config, "public_bid_cap")
         )
