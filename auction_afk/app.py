@@ -258,7 +258,7 @@ class AuctionAfkApp(ZApplication):
                             return Point(px, py)
         return None
 
-    def _click_area_smart(self, area_name: str, *, press_time: float = 0.10) -> bool:
+    def _click_area_smart(self, area_name: str, *, press_time: float = 0.20) -> bool:
         """按画面配置区域中心执行自适应点击。"""
         area = self.ctx.screen_loader.get_area("拍卖挂机-主流程画面", area_name)
         if area is None:
@@ -279,7 +279,7 @@ class AuctionAfkApp(ZApplication):
         *,
         reuse_ocr_map: dict | None = None,
         rect_1080: tuple[int, int, int, int] | None = None,
-        press_time: float = 0.10,
+        press_time: float = 0.20,
     ) -> bool:
         """优先按 OCR 精确定位目标文本，失败时回退至标定区域。"""
         ocr_map = reuse_ocr_map if reuse_ocr_map is not None else self._ocr_roi(None)[1]
@@ -906,7 +906,7 @@ class AuctionAfkApp(ZApplication):
 
         if inst.command == CommandType.OPEN_AGENT_SELECT:
             self._log_sync(f"[指令] {inst.reason}", force=True)
-            self._click_area_smart(inst.target_area, press_time=0.12)
+            self._click_area_smart(inst.target_area, press_time=0.20)
             return self.round_success(status="去选择代理人", wait=1.3)
 
         arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, "新贵场")
@@ -953,12 +953,12 @@ class AuctionAfkApp(ZApplication):
         )
         self._log_sync(f"[指令] {inst.reason}", force=True)
         if inst.target_text:
-            if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map, press_time=0.12):
+            if self._click_ocr_or_area((inst.target_text,), reuse_ocr_map=self._last_ocr_map, press_time=0.20):
                 time.sleep(0.40)
         self._click_ocr_or_area(
             ("确认选择", "确定", "确认", "装备", "锁定"),
             fallback_area="选人-确定按钮",
-            press_time=0.12,
+            press_time=0.20,
         )
         self.agent_switch_attempts += 1
         return self.round_wait(status="已确认代理人等待返回大厅校验", wait=1.4)
@@ -1126,7 +1126,7 @@ class AuctionAfkApp(ZApplication):
                 fallback_area=inst.target_area,
                 reuse_ocr_map=self._last_ocr_map,
                 rect_1080=slot_btn_rects.get(inst.slot),
-                press_time=0.14,
+                press_time=0.22,
             )
             if ok:
                 self.last_clue_buy_ts = time.monotonic()
@@ -1138,7 +1138,7 @@ class AuctionAfkApp(ZApplication):
         if inst.command == CommandType.CONFIRM_CLUE_SKIP:
             self._decision_gate.clear_pending()
             self._log_sync(f"[指令] {inst.reason}", force=True)
-            self._click_ocr_or_area(("确认", "确定"), reuse_ocr_map=self._last_ocr_map, press_time=0.12)
+            self._click_ocr_or_area(("确认", "确定"), reuse_ocr_map=self._last_ocr_map, press_time=0.20)
             if obs.round_num > 0:
                 self.clue_skipped_rounds.add(obs.round_num)
             self.last_clue_skip_ts = time.monotonic()
@@ -1171,7 +1171,7 @@ class AuctionAfkApp(ZApplication):
                 fallback_area=inst.target_area,
                 reuse_ocr_map=self._last_ocr_map,
                 rect_1080=(1480, 940, 1835, 1055),
-                press_time=0.13,
+                press_time=0.20,
             )
             if ok:
                 if obs.round_num > 0:
@@ -1227,7 +1227,7 @@ class AuctionAfkApp(ZApplication):
                 fallback_area="局内-右下继续按钮",
                 reuse_ocr_map=self._last_ocr_map,
                 rect_1080=(1480, 940, 1835, 1055),
-                press_time=0.13,
+                press_time=0.20,
             )
             if ok:
                 self.clue_wait_continue_clicked_key = cur_key
@@ -1479,7 +1479,7 @@ class AuctionAfkApp(ZApplication):
                 fallback_area="硬币结算-确认按钮",
                 reuse_ocr_map=self._last_ocr_map,
                 rect_1080=(790, 680, 1140, 790),
-                press_time=0.13,
+                press_time=0.20,
             )
             return self.round_wait(status="确认领取竞拍硬币", wait=1.2)
 
@@ -1487,7 +1487,7 @@ class AuctionAfkApp(ZApplication):
             self._click_ocr_or_area(
                 ("确认", "确定"),
                 reuse_ocr_map=self._last_ocr_map,
-                press_time=0.12,
+                press_time=0.20,
             )
             return self.round_wait(status="确认转化竞拍硬币", wait=1.2)
 

@@ -64,13 +64,44 @@ def is_game_foreground(ctx: ZContext) -> bool:
         return True
 
 
+def _pre_hover_target(
+    ctx: ZContext,
+    game_pos: Point,
+    *,
+    send_wm_move: bool = False,
+    settle_sec: float = 0.045,
+) -> bool:
+    """点击前先将光标移入目标按钮并悬停 ~3 帧，确保 Unity UGUI 先触发 PointerEnter 再按下。"""
+    if not _WIN32_AVAILABLE:
+        return False
+    try:
+        game_win = ctx.controller.game_win
+        hwnd = game_win.get_hwnd()
+        if not hwnd:
+            return False
+        scaled = game_win.get_scaled_game_pos(game_pos)
+        if scaled is None:
+            return False
+        cx, cy = int(scaled.x), int(scaled.y)
+        screen_x, screen_y = win32gui.ClientToScreen(hwnd, (cx, cy))
+        win32api.SetCursorPos((screen_x, screen_y))
+        if send_wm_move:
+            lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+            win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lparam)
+        if settle_sec > 0:
+            time.sleep(settle_sec)
+        return True
+    except Exception:
+        return False
+
+
 def _post_virtual_click(
     ctx: ZContext,
     game_pos: Point,
-    press_time: float = 0.1,
+    press_time: float = 0.20,
     target_label: str = "",
 ) -> bool:
-    """后台不抢焦点点击：定位 + 悬停 30ms + WM_ACTIVATE + PostMessage(0) + 抬起后滞留 80ms 再归位。"""
+    """后台不抢焦点点击：定位 + WM_MOUSEMOVE + 悬停 45ms + WM_ACTIVATE + 按压 200ms + 抬起滞留 80ms。"""
     if not _WIN32_AVAILABLE:
         return False
     old_pos: tuple[int, int] | None = None
@@ -86,23 +117,26 @@ def _post_virtual_click(
             return False
 
         cx, cy = int(scaled.x), int(scaled.y)
+        lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
         screen_x, screen_y = win32gui.ClientToScreen(hwnd, (cx, cy))
+        eff_press = max(0.20, float(press_time))
 
         old_pos = win32api.GetCursorPos()
         win32api.SetCursorPos((screen_x, screen_y))
-        time.sleep(0.03)
+        win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lparam)
+        time.sleep(0.045)
 
         win32gui.SendMessage(hwnd, win32con.WM_ACTIVATE, win32con.WA_ACTIVE, 0)
         time.sleep(0.02)
-        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, 0)
-        time.sleep(max(0.08, press_time))
-        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, 0)
+        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
+        time.sleep(eff_press)
+        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
         # 关键：抬起后停留 80ms (~5帧)，保证 Unity 主循环处理 WM_LBUTTONUP 时光标仍在按钮内
         time.sleep(0.08)
         log.info(
             f"[拍卖挂机][CLICK] mode=BG_VIRTUAL target={target_label or '-'} "
             f"pos1080=({game_pos.x},{game_pos.y}) client=({cx},{cy}) screen=({screen_x},{screen_y}) "
-            f"press={max(0.08, press_time):.2f}s ok=True"
+            f"press={eff_press:.2f}s ok=True"
         )
         return True
     except Exception:
@@ -142,17 +176,20 @@ def smart_click_point(
     game_pos: Point,
     *,
     prefer_bg_virtual: bool = False,
-    press_time: float = 0.10,
+    press_time: float = 0.20,
     target_label: str = "",
 ) -> bool:
-    """高可靠前后台自适应点击：严格对齐 OneDragon 原生控制器时序并输出诊断日志。"""
+    """高可靠前后台自适应点击：悬停 45ms -> 按压 >=180ms -> 抬起滞留 40ms，确保 Unity UI 稳定触发。"""
     od_bg = bool(getattr(ctx.controller, "background_mode", False))
     fg = is_game_foreground(ctx)
-    eff_press = max(0.08, float(press_time))
+    eff_press = max(0.18, float(press_time))
 
-    # 1. OneDragon 原生后台模式：直接交由原生控制器执行（绝不抢先拉走光标）
+    # 1. OneDragon 原生后台模式：先悬停 45ms（含 WM_MOUSEMOVE）再交由原生控制器长按点击
     if od_bg:
+        _pre_hover_target(ctx, game_pos, send_wm_move=True, settle_sec=0.045)
         ok = bool(ctx.controller.click(game_pos, press_time=eff_press))
+        if ok:
+            time.sleep(0.04)
         log.info(
             f"[拍卖挂机][CLICK] mode=OD_BG target={target_label or '-'} "
             f"pos1080=({game_pos.x},{game_pos.y}) fg={fg} press={eff_press:.2f}s ok={ok}"
@@ -179,8 +216,11 @@ def smart_click_point(
                 f"target={target_label or '-'} pos1080=({game_pos.x},{game_pos.y})"
             )
 
-    # 3. 前台标准点击：先移动悬停 25ms 再按下 100ms 抬起，确保 Unity Button 完整响应
+    # 3. 前台标准点击：先移动悬停 45ms 让 Unity 触发 PointerEnter，再按下 >=180ms 抬起并滞留 40ms
+    _pre_hover_target(ctx, game_pos, send_wm_move=False, settle_sec=0.045)
     ok = bool(ctx.controller.click(game_pos, press_time=eff_press))
+    if ok:
+        time.sleep(0.04)
     log.info(
         f"[拍卖挂机][CLICK] mode=OD_FG target={target_label or '-'} "
         f"pos1080=({game_pos.x},{game_pos.y}) fg={fg} press={eff_press:.2f}s ok={ok}"
