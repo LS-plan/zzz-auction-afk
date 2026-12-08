@@ -1,9 +1,9 @@
 {
   "id": "auction_afk",
   "name": "拍卖大亨挂机助手",
-  "summary": "绝区零拍卖大亨全自动游玩与挂机插件：适配 zzz-auction-predictor v1.0.0 双向采信闭环（自动买高收益线索、理性抢拍、贝叶斯动态终局竞拍与结算回传进化），亦支持大众场20万跟拍、纯挂机分红与富豪场妮可压分。",
-  "version": "1.0.0",
-  "versionCode": 8,
+  "summary": "绝区零拍卖大亨全自动游玩与挂机插件：适配 zzz-auction-predictor v1.0.3 双向采信闭环（自动买高收益线索、理性抢拍、放弃线与剩余出价次数门控及结算回传进化），亦支持大众场20万跟拍、纯挂机分红与富豪场妮可压分。",
+  "version": "1.0.3",
+  "versionCode": 9,
   "author": {
     "name": "LS-plan",
     "url": "https://github.com/LS-plan"

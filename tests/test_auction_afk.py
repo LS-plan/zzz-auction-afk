@@ -672,7 +672,7 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
 
 def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.0"
+    assert meta["version"] == "1.0.3"
     assert meta["versionCode"] >= 8
     assert "network" in meta["risk"]
 
@@ -703,6 +703,71 @@ def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -
     assert res["auto_started"] is True
     assert launched_cmds and "--plugin" in launched_cmds[0]
     assert launched_cmds[0][0] == str(fake_exe)
+
+
+def test_v103_walk_away_and_remaining_slots_gate():
+    board = BoardQuickStats()
+    # action="stop" -> cap=0
+    cap, note = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="xingui",
+        base_cap=0,
+        ref_min=500_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "stop",
+                "recommended_cap": 800_000,
+                "walk_away_bid": 760_000,
+                "remaining_bid_slots": 2,
+                "stop_reason": "超放弃线 · 停手吃分红",
+            },
+        },
+    )
+    assert cap == 0 and "超放弃线" in note
+
+    # remaining_bid_slots=0 -> cap=0
+    cap2, _ = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="xingui",
+        base_cap=0,
+        ref_min=500_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "bid",
+                "recommended_cap": 800_000,
+                "walk_away_bid": 800_000,
+                "remaining_bid_slots": 0,
+            },
+        },
+    )
+    assert cap2 == 0
+
+    # effective_walk_away_bid clamps recommended_cap
+    cap3, _ = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="xingui",
+        base_cap=0,
+        ref_min=400_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "bid",
+                "recommended_cap": 900_000,
+                "walk_away_bid": 760_000,
+                "effective_walk_away_bid": 780_000,
+                "remaining_bid_slots": 3,
+            },
+        },
+    )
+    assert cap3 == 780_000
 
 
 if __name__ == "__main__":

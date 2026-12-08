@@ -1,6 +1,6 @@
 [project]
 name = "zzz-auction-afk"
-version = "1.0.0"
+version = "1.0.3"
 description = "Auction Tycoon AFK & Reward Grinding Plugin for ZenlessZoneZero-OneDragon"
 requires-python = ">=3.11"
 readme = "README.md"

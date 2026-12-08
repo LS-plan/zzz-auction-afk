@@ -579,13 +579,17 @@ class AuctionAfkApp(ZApplication):
                         cb = predictor_decision.get("clue_buy") or {}
                         ca = predictor_decision.get("clue_auction") or {}
                         fb = predictor_decision.get("final_bid") or {}
+                        walk_away = int(fb.get('walk_away_bid') or 0)
+                        rem_slots = fb.get('remaining_bid_slots')
+                        slots_str = f" 余{rem_slots}次" if rem_slots is not None else ""
+                        walk_str = f" 放弃线={walk_away:,}" if walk_away > 0 else ""
                         log.info(
                             f"[拍卖挂机][预测器] RTT={self._bridge.last_rtt_ms:.0f}ms "
                             f"采信={self._bridge.last_trust_demand_pct:.0f}%({self._bridge.min_interval_sec:.2f}s) | "
                             f"P50={int(pred_meta.get('median_total') or 0):,} "
                             f"买线索={cb.get('action')}#{cb.get('slot', 0)} "
                             f"抢拍={ca.get('action')}#{ca.get('slot', 0)} "
-                            f"终局上限={int(fb.get('recommended_cap') or 0):,}"
+                            f"终局={fb.get('action', 'bid')}/{int(fb.get('recommended_cap') or 0):,}{walk_str}{slots_str}"
                         )
                     else:
                         log.warning(

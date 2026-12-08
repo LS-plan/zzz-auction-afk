@@ -775,18 +775,27 @@ def compute_dynamic_bid_cap(
     # 0. 预测器智能联动模式（核心闭环）
     if strategy == "predictor_smart_play":
         fb = (predictor_decision or {}).get("final_bid") if isinstance(predictor_decision, dict) else None
-        if isinstance(fb, dict) and int(fb.get("recommended_cap") or 0) > 0:
-            pred_cap = int(fb["recommended_cap"])
-            floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
-            raw_cap = max(pred_cap, floor_cap)
-            if ref_max > 0:
-                raw_cap = min(raw_cap, ref_max)
-            if max_final_bid_cap > 0:
-                raw_cap = min(raw_cap, max_final_bid_cap)
-            note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
-            if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
-                note += f" (触发硬封顶 {max_final_bid_cap:,})"
-            return raw_cap, note
+        if isinstance(fb, dict):
+            fb_action = str(fb.get("action") or "").strip().lower()
+            rem_slots = fb.get("remaining_bid_slots")
+            if fb_action == "stop" or (rem_slots is not None and int(rem_slots) <= 0):
+                stop_note = str(fb.get("stop_reason") or fb.get("reason") or "预测器判定超放弃线或无出价次数，停手吃分红")
+                return 0, stop_note
+            if int(fb.get("recommended_cap") or 0) > 0:
+                pred_cap = int(fb["recommended_cap"])
+                eff_walk = int(fb.get("effective_walk_away_bid") or fb.get("walk_away_bid") or 0)
+                if eff_walk > 0:
+                    pred_cap = min(pred_cap, eff_walk)
+                floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
+                raw_cap = max(pred_cap, floor_cap)
+                if ref_max > 0:
+                    raw_cap = min(raw_cap, ref_max)
+                if max_final_bid_cap > 0:
+                    raw_cap = min(raw_cap, max_final_bid_cap)
+                note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
+                if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
+                    note += f" (触发硬封顶 {max_final_bid_cap:,})"
+                return raw_cap, note
         # 预测器未上线/超时时的平滑降级：仅按 ref_min 绝对保底价套利
         fallback = ref_min if (enable_ref_floor_boost and ref_min > 0) else base_cap
         if max_final_bid_cap > 0 and fallback > 0:
