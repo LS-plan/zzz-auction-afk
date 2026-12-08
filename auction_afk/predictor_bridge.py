@@ -83,6 +83,7 @@ class PredictorBridgeClient:
             candidates.append(Path(env_dir))
         candidates.extend(
             [
+                Path(r"D:\Documents\data\Projects\zzz-auction-predictor"),
                 Path(r"D:\Downloads\QQ Downloads\zzz-auction-predictor\zzz-auction-predictor"),
                 Path(r"D:\Downloads\QQ Downloads\zzz-auction-predictor"),
                 Path.home() / "Downloads" / "zzz-auction-predictor",
@@ -95,6 +96,32 @@ class PredictorBridgeClient:
             nested = cand / "zzz-auction-predictor"
             if (nested / "src" / "zzz_auction" / "cli.py").is_file():
                 return nested
+        return None
+
+    def _discover_predictor_exe(self, configured_dir: str = "") -> Path | None:
+        """定位已安装的 v1.0.0 打包版 zzz-auction-server.exe。"""
+        candidates: list[Path] = []
+        env_exe = os.environ.get("ZZZ_AUCTION_PREDICTOR_EXE", "").strip()
+        if env_exe:
+            candidates.append(Path(env_exe))
+        if configured_dir:
+            p = Path(configured_dir)
+            candidates.append(p if p.suffix.lower() == ".exe" else p / "zzz-auction-server.exe")
+        candidates.extend(
+            [
+                Path(r"D:\Program Files\ZZZ-Auction-Predictor\zzz-auction-server.exe"),
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                / "ZZZ-Auction-Predictor"
+                / "zzz-auction-server.exe",
+                Path(os.environ.get("LOCALAPPDATA", ""))
+                / "Programs"
+                / "ZZZ-Auction-Predictor"
+                / "zzz-auction-server.exe",
+            ]
+        )
+        for cand in candidates:
+            if cand.is_file():
+                return cand
         return None
 
     def _post_json(self, url: str, payload: dict[str, Any] | None = None, timeout_sec: float = 1.5) -> dict[str, Any] | None:
@@ -136,10 +163,27 @@ class PredictorBridgeClient:
         detail = ""
 
         if health is None and start_if_offline:
-            pred_dir = self._discover_predictor_dir(configured_dir)
-            if pred_dir is not None:
-                parsed = urllib.parse.urlparse(self.base_url)
-                port = parsed.port or 8765
+            parsed = urllib.parse.urlparse(self.base_url)
+            port = parsed.port or 8765
+            pred_exe = self._discover_predictor_exe(configured_dir)
+            pred_dir = None if pred_exe is not None else self._discover_predictor_dir(configured_dir)
+            cmd: list[str] | None = None
+            launch_cwd: str | None = None
+            launch_label = ""
+
+            if pred_exe is not None:
+                cmd = [
+                    str(pred_exe),
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    str(port),
+                    "--no-browser",
+                    "--plugin",
+                ]
+                launch_cwd = str(pred_exe.parent)
+                launch_label = pred_exe.name
+            elif pred_dir is not None:
                 venv_py = pred_dir / ".venv" / "Scripts" / "python.exe"
                 if venv_py.is_file():
                     cmd = [
@@ -151,6 +195,7 @@ class PredictorBridgeClient:
                         "--port",
                         str(port),
                         "--no-browser",
+                        "--plugin",
                     ]
                 else:
                     uv_bin = shutil.which("uv") or "uv"
@@ -163,9 +208,14 @@ class PredictorBridgeClient:
                         "--port",
                         str(port),
                         "--no-browser",
+                        "--plugin",
                     ]
+                launch_cwd = str(pred_dir)
+                launch_label = pred_dir.name
+
+            if cmd is not None and launch_cwd is not None:
                 kwargs: dict[str, Any] = {
-                    "cwd": str(pred_dir),
+                    "cwd": launch_cwd,
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.DEVNULL,
                     "stdin": subprocess.DEVNULL,
@@ -184,11 +234,11 @@ class PredictorBridgeClient:
                         health = self.check_health(timeout_sec=0.4)
                         if health is not None:
                             break
-                    detail = f"自动拉起({pred_dir.name})" if health else f"已拉起但等待超时({pred_dir.name})"
+                    detail = f"自动拉起({launch_label})" if health else f"已拉起但等待超时({launch_label})"
                 except Exception as exc:
                     detail = f"自动启动失败({exc})"
             else:
-                detail = "未找到本地预测器目录"
+                detail = "未找到本地预测器目录或安装包"
 
         monitor_running = False
         hud_running = False

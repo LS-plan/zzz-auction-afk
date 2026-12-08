@@ -670,6 +670,41 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
     assert abs(cli.min_interval_sec - 0.45) < 1e-6 and cli.is_online is True
 
 
+def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
+    meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
+    assert meta["version"] == "1.0.0"
+    assert meta["versionCode"] >= 8
+    assert "network" in meta["risk"]
+
+    fake_exe = tmp_path / "zzz-auction-server.exe"
+    fake_exe.write_bytes(b"MZ")
+    monkeypatch.setenv("ZZZ_AUCTION_PREDICTOR_EXE", str(fake_exe))
+    cli = PredictorBridgeClient("http://127.0.0.1:18779")
+    assert cli._discover_predictor_exe() == fake_exe
+
+    launched_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        pass
+
+    def _fake_popen(cmd, **kwargs):
+        launched_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr("auction_afk.predictor_bridge.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(cli, "check_health", lambda timeout_sec=0.25: None)
+    monkeypatch.setattr("auction_afk.predictor_bridge.time.sleep", lambda _: None)
+    res = cli.ensure_backend_monitoring_and_hud(
+        start_if_offline=True,
+        auto_monitor=False,
+        auto_hud=False,
+        startup_wait_sec=0.1,
+    )
+    assert res["auto_started"] is True
+    assert launched_cmds and "--plugin" in launched_cmds[0]
+    assert launched_cmds[0][0] == str(fake_exe)
+
+
 if __name__ == "__main__":
     test_metadata_consistency()
     test_screen_info_yaml_valid()
