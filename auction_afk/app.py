@@ -945,6 +945,12 @@ class AuctionAfkApp(ZApplication):
         if obs.phase != "CHAR_SELECT":
             return self.round_success(status="回到检测")
 
+        joined = " ".join(str(k) for k in self._last_ocr_map)
+        if self._effective_agent_id() == "yeshunguang" and "品类揭示" in joined:
+            self._click_ocr_or_area(("确认选择", "确定", "确认"), reuse_ocr_map=self._last_ocr_map, press_time=0.20)
+            self.agent_switch_done = True
+            return self.round_wait(status="已是叶瞬光（品类揭示），直接确认", wait=1.0)
+
         inst = plan_next_instruction(
             obs=obs,
             strategy=self.config.strategy,
@@ -1438,6 +1444,8 @@ class AuctionAfkApp(ZApplication):
                         screen_rgb=self.last_screenshot,
                         force=True,
                     )
+                    # 给本地 predictor bridge 一点时间入库，避免刚结算就点下一步导致丢帧
+                    time.sleep(1.0)
 
         self._click_ocr_or_area(
             ("下一步", "返回大厅", "确认"),
