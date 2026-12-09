@@ -16,7 +16,7 @@ from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from . import const
 from .config import AuctionAfkConfig
 from .input_helper import smart_click_point, smart_tap_key
-from .predictor_bridge import PredictorBridgeClient
+from .predictor_bridge import ACTIVATION_HINT, PredictorBridgeClient
 from .state_parser import (
     AGENT_OCR_NAMES,
     ARENA_DISPLAY_NAMES,
@@ -87,6 +87,7 @@ class AuctionAfkApp(ZApplication):
         self.stats_writer: StatsWriter | None = stats_writer
 
         self._started_logged: bool = False
+        self._activation_warned: bool = False
         self.completed_matches: int = 0
         self.agent_switch_done: bool = False
         self.agent_switch_attempts: int = 0
@@ -657,7 +658,9 @@ class AuctionAfkApp(ZApplication):
                     auto_hud=True,
                 )
                 health = boot.get("health")
-                if boot.get("online"):
+                if boot.get("online") and self._bridge.requires_activation:
+                    bridge_str = "在线·尚未激活"
+                elif boot.get("online"):
                     sp_cnt = (health or {}).get("sprites_loaded", 0)
                     auto_s = "·自动拉起" if boot.get("auto_started") else ""
                     mon_s = "监控开" if boot.get("monitor_running") else "监控关"
@@ -674,6 +677,15 @@ class AuctionAfkApp(ZApplication):
                 f"OD后台={od_bg} 虚拟后台={self.config.enable_bg_virtual_click} | 目标={target_str}",
                 force=True,
             )
+
+        if self.config.enable_predictor_bridge and self._bridge.requires_activation:
+            if self.config.strategy == "predictor_smart_play":
+                # 智能联动离不开预测器：未激活时停下并明确告知，而不是悄悄降级成保底策略继续打
+                self._log_sync(f"[预测器] {ACTIVATION_HINT}", force=True)
+                return self.round_fail(status=ACTIVATION_HINT)
+            if not self._activation_warned:
+                self._activation_warned = True
+                self._log_sync(f"[预测器] {ACTIVATION_HINT}（当前策略不依赖预测器，继续运行）", force=True)
 
         if self._check_target_reached():
             return self.round_success(status="达到目标局数")

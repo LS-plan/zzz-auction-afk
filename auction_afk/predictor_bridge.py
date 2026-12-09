@@ -6,6 +6,8 @@
 3. `request_decision`: 决策节点（线索购买 / 线索抢拍 / 终局竞拍）同步拉取结构化决策（超时 0.85s），
    可附带 1280x720 压缩 JPEG 帧，使预测器即使在游戏处于后台遮挡态也能完成完整 12×10 盘面+349图鉴解析。
 4. 预测器离线或超时时静默返回 None，由一条龙平滑降级至 ref_min 保底策略，绝不中断挂机。
+5. 预测器在线但尚未封测激活时（健康检查 `requires_activation` 或决策接口 403），置位
+   `requires_activation`，由插件明确提示用户先激活，而不是误判为离线后悄悄降级。
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -28,6 +31,21 @@ import numpy as np
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
+ACTIVATION_HINT = (
+    "预测器尚未激活：请打开预测器，把界面上的消息码发给开发者换取签名码完成激活；"
+    "或在插件设置里改用不依赖预测器的策略"
+)
+
+
+def _is_activation_error(exc: BaseException) -> bool:
+    """预测器未激活时受保护接口返回 403 + `{"requires_activation": true}`。"""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 403:
+        return False
+    try:
+        body = json.loads(exc.read().decode("utf-8", errors="ignore") or "{}")
+    except Exception:
+        return False
+    return bool(isinstance(body, dict) and body.get("requires_activation"))
 
 
 def encode_frame_jpeg_b64(screen_rgb: np.ndarray | None, quality: int = 78) -> str | None:
@@ -69,6 +87,7 @@ class PredictorBridgeClient:
         self.last_decision: dict[str, Any] | None = None
         self.last_rtt_ms: float = 0.0
         self.is_online: bool = False
+        self.requires_activation: bool = False
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
         self._spawned_proc: subprocess.Popen[Any] | None = None
@@ -299,6 +318,7 @@ class PredictorBridgeClient:
                 if raw:
                     data = json.loads(raw)
                     self.is_online = bool(data.get("ok"))
+                    self.requires_activation = bool(data.get("requires_activation"))
                     return data
         except Exception:
             self.is_online = False
@@ -332,13 +352,18 @@ class PredictorBridgeClient:
                 self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 if raw:
                     data = json.loads(raw)
+                    self.requires_activation = False
                     self.apply_server_feedback(data)
                     self._last_sent_ts = time.monotonic()
                     dec = data.get("decision")
                     return dec if isinstance(dec, dict) else None
-        except Exception:
+        except Exception as exc:
             self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            self.is_online = False
+            if _is_activation_error(exc):
+                self.is_online = True
+                self.requires_activation = True
+            else:
+                self.is_online = False
         return None
 
     def push_async(
@@ -372,9 +397,14 @@ class PredictorBridgeClient:
                 with urllib.request.urlopen(req, timeout=0.6 if force else 0.3) as resp:
                     raw = resp.read().decode("utf-8", errors="ignore")
                     if raw:
+                        self.requires_activation = False
                         self.apply_server_feedback(json.loads(raw))
-            except Exception:
-                self.is_online = False
+            except Exception as exc:
+                if _is_activation_error(exc):
+                    self.is_online = True
+                    self.requires_activation = True
+                else:
+                    self.is_online = False
             finally:
                 self._inflight = False
 
