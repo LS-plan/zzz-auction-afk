@@ -89,6 +89,10 @@ class AuctionAfkApp(ZApplication):
         self._started_logged: bool = False
         self._activation_warned: bool = False
         self.completed_matches: int = 0
+        self._match_seq: int = 1
+        self._match_dirty: bool = False
+        self.match_clue_auction_bids: dict[int, int] = {}
+        self.match_final_bids: int = 0
         self.agent_switch_done: bool = False
         self.agent_switch_attempts: int = 0
         self.early_bid_triggered: bool = False
@@ -130,6 +134,11 @@ class AuctionAfkApp(ZApplication):
 
     def _reset_match_state(self) -> None:
         """新开一局或退回大厅时清理单局状态，避免跨局串数据。"""
+        if self._match_dirty:
+            self._match_seq += 1
+            self._match_dirty = False
+        self.match_clue_auction_bids.clear()
+        self.match_final_bids = 0
         self.settlement_recorded_for_match = False
         self.early_bid_triggered = False
         self.match_kafka_seat = None
@@ -343,6 +352,8 @@ class AuctionAfkApp(ZApplication):
                         "round_num": 0,
                         "arena": self.config.effective_arena,
                         "agent_id": equipped or self._effective_agent_id(),
+                        "plugin_match_seq": self._match_seq,
+                        "lobby_balance": coins,
                     }
                 )
             return FrameObservation(
@@ -358,6 +369,7 @@ class AuctionAfkApp(ZApplication):
             return FrameObservation(phase=phase, round_num=0, player1_ready=p1_r)
 
         if phase == "SETTLEMENT":
+            self._match_dirty = True
             st = parse_settlement_snapshot(full_texts)
             self._log_phase_change(
                 phase,
@@ -372,6 +384,7 @@ class AuctionAfkApp(ZApplication):
             return FrameObservation(phase=phase, round_num=4)
 
         if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
+            self._match_dirty = True
             self._decision_gate.on_phase_or_round_change(phase, round_num)
             # 优先从整帧 OCR 的「参考估值 L ~ U」文本提取（避免单行裁剪把左侧硬币图标误读为多余首位数字！）
             ref_min_now, ref_max_now = 0, 0
@@ -547,6 +560,12 @@ class AuctionAfkApp(ZApplication):
                 if (self.match_ref_max > 0 and (sane_ref_min is None or self.match_ref_max >= sane_ref_min))
                 else None
             )
+            my_bids_round: int | None = None
+            if phase == "CLUE_AUCTION":
+                my_bids_round = self.match_clue_auction_bids.get(round_num, 0)
+            elif phase == "FINAL_BID":
+                my_bids_round = self.match_final_bids
+            exec_lat_ms = int(round(self._bridge.last_rtt_ms)) if self._bridge.last_rtt_ms > 0 else None
             bridge_payload = {
                 "source": "onedragon_auction_afk",
                 "phase": phase,
@@ -566,6 +585,10 @@ class AuctionAfkApp(ZApplication):
                 "risk_profile": self.config.predictor_risk_profile,
                 "max_clue_buy_cost": self.config.max_clue_buy_cost,
                 "max_clue_auction_cost": self.config.max_clue_auction_cost,
+                "plugin_match_seq": self._match_seq,
+                "my_bids_this_round": my_bids_round,
+                "exec_latency_ms": exec_lat_ms,
+                "wait_ms": 600 if request_decision else None,
             }
 
             predictor_decision = None
@@ -1328,6 +1351,7 @@ class AuctionAfkApp(ZApplication):
             if ok:
                 self.last_auction_bid_ts = time.monotonic()
                 self.auction_cooldown_sec = inst.cooldown_seconds
+                self.match_clue_auction_bids[obs.round_num] = self.match_clue_auction_bids.get(obs.round_num, 0) + 1
             return self.round_wait(status=f"已竞价卡位#{inst.slot}", wait=inst.wait_seconds)
 
         self._decision_gate.clear_pending()
@@ -1386,16 +1410,24 @@ class AuctionAfkApp(ZApplication):
                 return self.round_wait(status="终局出价指令稳态确认中", wait=0.55)
             dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
             self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
-            self._click_ocr_or_area(
-                ("最低出价",),
-                fallback_area="终局-最低出价按钮",
-                reuse_ocr_map=self._last_ocr_map,
-            )
-            time.sleep(0.28)
-            self._click_ocr_or_area(("确认出价",), fallback_area="终局-确认出价按钮")
+            if inst.recommended_button == "confirm_bid":
+                self._click_ocr_or_area(
+                    ("确认出价",),
+                    fallback_area="终局-确认出价按钮",
+                    reuse_ocr_map=self._last_ocr_map,
+                )
+            else:
+                self._click_ocr_or_area(
+                    ("最低出价",),
+                    fallback_area="终局-最低出价按钮",
+                    reuse_ocr_map=self._last_ocr_map,
+                )
+                time.sleep(0.28)
+                self._click_ocr_or_area(("确认出价",), fallback_area="终局-确认出价按钮")
             self.last_bid_submit_ts = time.monotonic()
             self.bid_cooldown_sec = inst.cooldown_seconds
-            return self.round_wait(status="已提交最低出价", wait=inst.wait_seconds)
+            self.match_final_bids += 1
+            return self.round_wait(status="已提交出价", wait=inst.wait_seconds)
 
         self._decision_gate.clear_pending()
         self._log_sync(inst.reason)
@@ -1447,6 +1479,7 @@ class AuctionAfkApp(ZApplication):
                             "round_num": 4,
                             "arena": self.config.effective_arena,
                             "agent_id": self._effective_agent_id(),
+                            "plugin_match_seq": self._match_seq,
                             "settlement_value": st.actual_value,
                             "winner_cost": st.winner_cost if st.winner_cost > 0 else None,
                             "my_net_delta": st.net_delta,

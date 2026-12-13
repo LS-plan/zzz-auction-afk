@@ -672,8 +672,8 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
 
 def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.3"
-    assert meta["versionCode"] >= 8
+    assert meta["version"] == "1.0.11"
+    assert meta["versionCode"] >= 11
     assert "network" in meta["risk"]
 
     fake_exe = tmp_path / "zzz-auction-server.exe"
@@ -768,6 +768,301 @@ def test_v103_walk_away_and_remaining_slots_gate():
         },
     )
     assert cap3 == 780_000
+
+
+def test_v1011_committed_gate_blocks_premature_skip_and_bid() -> None:
+    # 1. CLUE_BUY: committed=False must WAIT, never click 「继续」 prematurely
+    inst_buy_wait = plan_next_instruction(
+        obs=FrameObservation(
+            phase="CLUE_BUY",
+            round_num=1,
+            countdown_sec=18,
+            continue_btn_enabled=True,
+            predictor_decision={
+                "ready": True,
+                "committed": False,
+                "clue_buy": {
+                    "action": "skip",
+                    "slot": 0,
+                    "reason": "等待线索卡片识别完成（暂不点继续）",
+                },
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_buy_wait.command == CommandType.WAIT
+    assert "暂不点继续" in inst_buy_wait.reason
+
+    # 2. CLUE_AUCTION: committed=False must WAIT even if action is bid_slot
+    inst_auc_wait = plan_next_instruction(
+        obs=FrameObservation(
+            phase="CLUE_AUCTION",
+            round_num=2,
+            countdown_sec=12,
+            predictor_decision={
+                "ready": True,
+                "committed": False,
+                "clue_auction": {"action": "bid_slot", "slot": 1, "reason": "评估未稳"},
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_auc_wait.command == CommandType.WAIT
+
+    # 3. FINAL_BID: committed=False must WAIT on bid
+    inst_fb_wait = plan_next_instruction(
+        obs=FrameObservation(
+            phase="FINAL_BID",
+            round_num=4,
+            countdown_sec=12,
+            final_bid=FinalBidSnapshot(250_000, 0, False, 5),
+            predictor_decision={
+                "ready": True,
+                "committed": False,
+                "final_bid": {
+                    "action": "bid",
+                    "recommended_button": "min_bid",
+                    "recommended_cap": 2_000_000,
+                    "walk_away_bid": 2_000_000,
+                    "remaining_bid_slots": 5,
+                },
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_fb_wait.command == CommandType.WAIT
+
+
+def test_v1011_expired_and_leading_slot_filtering_and_explore_pick() -> None:
+    from types import SimpleNamespace
+
+    from auction_afk.state_parser import ShopClueCard, parse_shop_clue_cards_from_ocr
+
+    # OCR extracts expired / purchased flags cleanly
+    ocr_map = {
+        "存在至少2个金品藏品": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1500, y=300))]),
+        "已结束": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1650, y=400))]),
+        "最高价值藏品为工艺类": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1500, y=520))]),
+        "2,000": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1660, y=620))]),
+        "包含至少1个红品藏品": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1500, y=740))]),
+        "已购买": SimpleNamespace(results=[SimpleNamespace(center=SimpleNamespace(x=1660, y=840))]),
+    }
+    cards = parse_shop_clue_cards_from_ocr(ocr_map, img_w=1920, img_h=1080, leading_slots={2})
+    by_slot = {c.slot: c for c in cards}
+    assert by_slot[1].expired is True and by_slot[1].disabled is True
+    assert by_slot[2].is_leading is True and by_slot[2].expired is False
+    assert by_slot[3].purchased is True and by_slot[3].disabled is True
+    assert by_slot[1].to_bridge_dict()["expired"] is True
+    assert by_slot[3].to_bridge_dict()["purchased"] is True
+
+    # Never click an expired slot even if predictor recommends it
+    inst_exp = plan_next_instruction(
+        obs=FrameObservation(
+            phase="CLUE_AUCTION",
+            round_num=2,
+            countdown_sec=10,
+            shop_clues=(
+                ShopClueCard(slot=1, text="存在至少2个金品藏品", cost=4_000, expired=True, disabled=True),
+            ),
+            predictor_decision={
+                "ready": True,
+                "committed": True,
+                "clue_auction": {"action": "bid_slot", "slot": 1, "current_cost": 4_000},
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_exp.command == CommandType.WAIT
+
+    # Never click a 1P-already-leading slot
+    inst_lead = plan_next_instruction(
+        obs=FrameObservation(
+            phase="CLUE_AUCTION",
+            round_num=2,
+            countdown_sec=10,
+            shop_clues=(
+                ShopClueCard(slot=2, text="最高价值藏品为工艺类", cost=2_000, is_leading=True),
+            ),
+            predictor_decision={
+                "ready": True,
+                "committed": True,
+                "clue_auction": {"action": "bid_slot", "slot": 2, "current_cost": 2_000},
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_lead.command == CommandType.WAIT
+
+    # auction_explore_pick floor-price exploration executes cleanly without being dropped
+    inst_explore = plan_next_instruction(
+        obs=FrameObservation(
+            phase="CLUE_AUCTION",
+            round_num=2,
+            countdown_sec=10,
+            shop_clues=(
+                ShopClueCard(slot=2, text="最高价值藏品为工艺类", cost=2_000, is_leading=False),
+            ),
+            predictor_decision={
+                "ready": True,
+                "committed": True,
+                "clue_auction": {
+                    "action": "bid_slot",
+                    "slot": 2,
+                    "current_cost": 2_000,
+                    "net_evsi": -500.0,
+                    "auction_explore_pick": True,
+                    "timing": {"mode": "now", "fire_at_s_left": None, "reason": "开局出价"},
+                    "reason": "卡位#2 底价探盘",
+                },
+            },
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_explore.command == CommandType.BID_CLUE_AUCTION
+    assert inst_explore.slot == 2
+    assert "低价探盘" in inst_explore.reason
+
+
+def test_v1011_timing_snipe_and_final_bid_button_and_single_walk_away() -> None:
+    board = BoardQuickStats()
+    # Single walk_away_bid: NOT lifted by ref_min and NEVER capped by ref_max
+    cap_no_refmax, _ = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        ref_min=2_100_000,
+        ref_max=1_800_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "bid",
+                "recommended_button": "min_bid",
+                "recommended_cap": 2_000_000,
+                "walk_away_bid": 2_000_000,
+                "effective_walk_away_bid": 2_000_000,
+                "remaining_bid_slots": 4,
+            },
+        },
+    )
+    assert cap_no_refmax == 2_000_000
+
+    # recommended_button="none" -> cap=0
+    cap_none, _ = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        ref_min=1_500_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "bid",
+                "recommended_button": "none",
+                "recommended_cap": 2_000_000,
+                "walk_away_bid": 2_000_000,
+            },
+        },
+    )
+    assert cap_none == 0
+
+    # timing snipe: holds when countdown > fire_at_s_left, fires when <= fire_at_s_left
+    snipe_dec = {
+        "ready": True,
+        "committed": True,
+        "final_bid": {
+            "action": "bid",
+            "recommended_button": "confirm_bid",
+            "recommended_cap": 2_250_000,
+            "walk_away_bid": 2_250_000,
+            "remaining_bid_slots": 3,
+            "timing": {"mode": "snipe", "fire_at_s_left": 2.2, "reason": "留 3 次给收尾，倒计时 ≤2.2s 再追回"},
+        },
+    }
+    inst_hold = plan_next_instruction(
+        obs=FrameObservation(
+            phase="FINAL_BID",
+            round_num=4,
+            countdown_sec=6,
+            final_bid=FinalBidSnapshot(1_750_000, 2_000_000, False, 3),
+            predictor_decision=snipe_dec,
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_hold.command == CommandType.WAIT
+    assert "收尾" in inst_hold.reason
+
+    inst_fire = plan_next_instruction(
+        obs=FrameObservation(
+            phase="FINAL_BID",
+            round_num=4,
+            countdown_sec=2,
+            final_bid=FinalBidSnapshot(1_750_000, 2_000_000, False, 3),
+            predictor_decision=snipe_dec,
+        ),
+        strategy="predictor_smart_play",
+        arena_key="upstart",
+        base_cap=0,
+        preferred_agent="yeshunguang",
+        enable_asset_guard=True,
+        enable_ref_floor_boost=True,
+        match_wait_seconds=5.0,
+    )
+    assert inst_fire.command == CommandType.SUBMIT_MIN_BID
+    assert inst_fire.recommended_button == "confirm_bid"
+    assert inst_fire.target_text == "确认出价"
+
+
+def test_v1011_app_settlement_buffer_and_yeshunguang_guard() -> None:
+    app_src = (PLUGIN_REPO / "auction_afk" / "app.py").read_text(encoding="utf-8")
+    assert '"品类揭示" in joined' in app_src
+    assert "force=True" in app_src
+    assert "time.sleep(1.0)" in app_src
+    assert '"plugin_match_seq": self._match_seq' in app_src
 
 
 if __name__ == "__main__":

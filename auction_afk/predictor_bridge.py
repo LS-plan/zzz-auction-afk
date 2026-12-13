@@ -88,6 +88,7 @@ class PredictorBridgeClient:
         self.last_rtt_ms: float = 0.0
         self.is_online: bool = False
         self.requires_activation: bool = False
+        self.server_needs_frame: bool | None = None
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
         self._spawned_proc: subprocess.Popen[Any] | None = None
@@ -305,6 +306,8 @@ class PredictorBridgeClient:
                 self.last_trust_demand_pct = float(dem)
             except (TypeError, ValueError):
                 pass
+        if "needs_frame" in data:
+            self.server_needs_frame = bool(data.get("needs_frame"))
         dec = data.get("decision")
         if isinstance(dec, dict):
             self.last_decision = dec
@@ -394,7 +397,7 @@ class PredictorBridgeClient:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=0.6 if force else 0.3) as resp:
+                with urllib.request.urlopen(req, timeout=1.2 if force else 0.35) as resp:
                     raw = resp.read().decode("utf-8", errors="ignore")
                     if raw:
                         self.requires_activation = False

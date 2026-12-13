@@ -50,6 +50,8 @@ class ShopClueCard:
     cost: int
     is_leading: bool = False
     disabled: bool = False
+    expired: bool = False
+    purchased: bool = False
 
     def to_bridge_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +60,8 @@ class ShopClueCard:
             "cost": self.cost,
             "is_leading": self.is_leading,
             "disabled": self.disabled,
+            "expired": self.expired,
+            "purchased": self.purchased,
         }
 
 
@@ -209,6 +213,7 @@ class ActionInstruction:
     target_area: str = ""
     dynamic_bid_cap: int = 0
     slot: int = 0
+    recommended_button: str = ""
 
 
 ARENA_DISPLAY_NAMES: dict[str, str] = {
@@ -417,7 +422,9 @@ def parse_shop_clue_cards_from_ocr(
 
     cards: list[ShopClueCard] = []
     skip_tokens = {"BUY", "BID", "购买", "竞价", "CLUE", "已有线索", "继续"}
-    disabled_tokens = ("已达上限", "已购买", "售罄")
+    expired_tokens = ("已结束", "竞拍结束", "已成交", "已流拍")
+    purchased_tokens = ("已购买", "已获得")
+    disabled_tokens = ("已达上限", "已购买", "已获得", "售罄")
 
     for slot, y0, y1 in _SLOT_Y_BANDS_1080:
         band = sorted(
@@ -429,8 +436,18 @@ def parse_shop_clue_cards_from_ocr(
         desc_parts: list[str] = []
         cost_val: int | None = None
         is_disabled = False
+        is_expired = False
+        is_purchased = False
         mid_y = y0 + (y1 - y0) * 0.56
         for cx, cy, txt in band:
+            if any(et in txt for et in expired_tokens):
+                is_expired = True
+                is_disabled = True
+                continue
+            if any(pt in txt for pt in purchased_tokens):
+                is_purchased = True
+                is_disabled = True
+                continue
             if any(dt in txt for dt in disabled_tokens):
                 is_disabled = True
                 continue
@@ -459,6 +476,8 @@ def parse_shop_clue_cards_from_ocr(
                     cost=cost_val if cost_val is not None else 1_000,
                     is_leading=(slot in lead_set),
                     disabled=is_disabled,
+                    expired=is_expired,
+                    purchased=is_purchased,
                 )
             )
     return tuple(cards)
@@ -753,6 +772,32 @@ def parse_final_bid_snapshot(
     )
 
 
+def _should_hold_for_timing(
+    timing: Any,
+    countdown_sec: int | float | None,
+) -> tuple[bool, str]:
+    """根据预测器 v1.0.6+ `timing` 门控判断是否暂缓出价（hold / snipe 收尾窗等待）。"""
+    if not isinstance(timing, dict):
+        return False, ""
+    mode = str(timing.get("mode") or "").strip().lower()
+    reason = str(timing.get("reason") or "").strip()
+    if mode == "hold":
+        return True, reason or "预测器时机门控：暂不出价"
+    if mode == "snipe":
+        fire_at = timing.get("fire_at_s_left")
+        if fire_at is not None and countdown_sec is not None:
+            try:
+                if float(countdown_sec) > float(fire_at):
+                    return (
+                        True,
+                        reason
+                        or f"收尾窗等待：余 {countdown_sec}s > 触发线 {float(fire_at):.1f}s",
+                    )
+            except (TypeError, ValueError):
+                pass
+    return False, ""
+
+
 def compute_dynamic_bid_cap(
     strategy: str,
     arena_key: str,
@@ -772,24 +817,29 @@ def compute_dynamic_bid_cap(
     entry_fee = ARENA_ENTRY_FEES.get(arena_key, 0)
     step = ARENA_BID_STEPS.get(arena_key, 20_000)
 
-    # 0. 预测器智能联动模式（核心闭环）
+    # 0. 预测器智能联动模式（核心闭环：单一放弃线 walk_away_bid，ref_max 仅作弱参考绝不封顶）
     if strategy == "predictor_smart_play":
         fb = (predictor_decision or {}).get("final_bid") if isinstance(predictor_decision, dict) else None
         if isinstance(fb, dict):
             fb_action = str(fb.get("action") or "").strip().lower()
+            rec_btn = str(fb.get("recommended_button") or "").strip().lower()
             rem_slots = fb.get("remaining_bid_slots")
-            if fb_action == "stop" or (rem_slots is not None and int(rem_slots) <= 0):
+            if (
+                fb_action == "stop"
+                or rec_btn == "none"
+                or (rem_slots is not None and int(rem_slots) <= 0)
+            ):
                 stop_note = str(fb.get("stop_reason") or fb.get("reason") or "预测器判定超放弃线或无出价次数，停手吃分红")
                 return 0, stop_note
-            if int(fb.get("recommended_cap") or 0) > 0:
-                pred_cap = int(fb["recommended_cap"])
-                eff_walk = int(fb.get("effective_walk_away_bid") or fb.get("walk_away_bid") or 0)
+            pred_cap = int(fb.get("recommended_cap") or 0)
+            eff_walk = int(fb.get("effective_walk_away_bid") or fb.get("walk_away_bid") or 0)
+            if eff_walk > 0 or pred_cap > 0:
                 if eff_walk > 0:
-                    pred_cap = min(pred_cap, eff_walk)
-                floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
-                raw_cap = max(pred_cap, floor_cap)
-                if ref_max > 0:
-                    raw_cap = min(raw_cap, ref_max)
+                    # v1.0.7+ 单一放弃线：不再用 ref_min 向上突破放弃线，也绝不用 ref_max 截断
+                    raw_cap = min(pred_cap, eff_walk) if pred_cap > 0 else eff_walk
+                else:
+                    floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
+                    raw_cap = max(pred_cap, floor_cap)
                 if max_final_bid_cap > 0:
                     raw_cap = min(raw_cap, max_final_bid_cap)
                 note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
@@ -973,7 +1023,7 @@ def plan_next_instruction(
                 reason=f"第{obs.round_num or '?'}回合已点击继续，等待其他玩家确认中",
             )
 
-        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI 决策购买最优线索卡（不依赖继续按钮亮暗！）
+        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI / 探盘决策购买最优线索卡（不依赖继续按钮亮暗！）
         if (
             strategy == "predictor_smart_play"
             and enable_clue_buy_ai
@@ -982,17 +1032,34 @@ def plan_next_instruction(
         ):
             if isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
                 cb = obs.predictor_decision.get("clue_buy") or {}
+                if obs.predictor_decision.get("committed") is False:
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        wait_seconds=0.5,
+                        reason=str(
+                            cb.get("reason")
+                            or f"第{obs.round_num or '?'}回合等待预测器线索评估稳定（committed=False，暂不点继续）"
+                        ),
+                    )
                 slot = int(cb.get("slot") or 0)
                 if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
-                    return ActionInstruction(
-                        command=CommandType.BUY_CLUE_SLOT,
-                        slot=slot,
-                        target_text="购买",
-                        target_area=f"局内-线索卡位{slot}购买",
-                        wait_seconds=0.85,
-                        cooldown_seconds=1.2,
-                        reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
-                    )
+                    card = next((c for c in obs.shop_clues if c.slot == slot), None)
+                    if card is not None and (card.expired or card.disabled) and not card.purchased:
+                        return ActionInstruction(
+                            command=CommandType.WAIT,
+                            wait_seconds=0.6,
+                            reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束或不可购买，跳过点击等待刷新",
+                        )
+                    if card is None or not card.purchased:
+                        return ActionInstruction(
+                            command=CommandType.BUY_CLUE_SLOT,
+                            slot=slot,
+                            target_text="购买",
+                            target_area=f"局内-线索卡位{slot}购买",
+                            wait_seconds=0.85,
+                            cooldown_seconds=1.2,
+                            reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
+                        )
             elif obs.countdown_sec is None or obs.countdown_sec >= 5:
                 return ActionInstruction(
                     command=CommandType.WAIT,
@@ -1029,6 +1096,15 @@ def plan_next_instruction(
             and obs.predictor_decision.get("ready")
         ):
             ca = obs.predictor_decision.get("clue_auction") or {}
+            if obs.predictor_decision.get("committed") is False:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    wait_seconds=0.5,
+                    reason=str(
+                        ca.get("reason")
+                        or f"第{obs.round_num or '?'}回合等待预测器线索竞拍评估稳定（committed=False）"
+                    ),
+                )
             action = str(ca.get("action") or "skip")
             slot = int(ca.get("slot") or 0)
             if action == "hold_leading":
@@ -1038,12 +1114,32 @@ def plan_next_instruction(
                     reason=str(ca.get("reason") or f"线索拍卖卡位#{slot}已领先，静默等待倒计时"),
                 )
             if action == "bid_slot" and slot in (1, 2, 3):
+                card = next((c for c in obs.shop_clues if c.slot == slot), None)
+                if ca.get("expired") or (
+                    card is not None
+                    and (card.expired or card.is_leading or card.purchased or card.disabled)
+                ):
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        wait_seconds=0.8,
+                        reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束/已领先/已获拍，禁止点击",
+                    )
+                hold_timing, timing_reason = _should_hold_for_timing(
+                    ca.get("timing"), obs.countdown_sec
+                )
+                if hold_timing:
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        wait_seconds=0.45,
+                        reason=f"第{obs.round_num or '?'}回合线索抢拍时机等待：{timing_reason}",
+                    )
                 if bid_cooldown_remaining > 0:
                     return ActionInstruction(
                         command=CommandType.WAIT,
                         wait_seconds=min(0.9, bid_cooldown_remaining),
                         reason=f"线索抢拍防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
                     )
+                explore_tag = "[低价探盘]" if ca.get("auction_explore_pick") else ""
                 return ActionInstruction(
                     command=CommandType.BID_CLUE_AUCTION,
                     slot=slot,
@@ -1051,7 +1147,7 @@ def plan_next_instruction(
                     target_area=f"局内-线索卡位{slot}购买",
                     wait_seconds=1.0,
                     cooldown_seconds=2.2,
-                    reason=f"第{obs.round_num or '?'}回合线索抢拍：{ca.get('reason', f'竞价卡位#{slot}')}",
+                    reason=f"第{obs.round_num or '?'}回合线索抢拍{explore_tag}：{ca.get('reason', f'竞价卡位#{slot}')}",
                 )
             return ActionInstruction(
                 command=CommandType.WAIT,
@@ -1074,6 +1170,19 @@ def plan_next_instruction(
 
     if obs.phase == "FINAL_BID":
         snap = obs.final_bid or FinalBidSnapshot(0, 0, False, None)
+        pred_fb = (
+            obs.predictor_decision.get("final_bid")
+            if (
+                strategy == "predictor_smart_play"
+                and isinstance(obs.predictor_decision, dict)
+                and obs.predictor_decision.get("ready")
+                and isinstance(obs.predictor_decision.get("final_bid"), dict)
+            )
+            else None
+        )
+        pred_fb_action = str((pred_fb or {}).get("action") or "").strip().lower()
+        pred_rec_btn = str((pred_fb or {}).get("recommended_button") or "").strip().lower()
+
         dyn_cap, cap_note = compute_dynamic_bid_cap(
             strategy=strategy,
             arena_key=arena_key,
@@ -1094,6 +1203,14 @@ def plan_next_instruction(
                 reason=f"终局不出价（{cap_note}），坐等结算吃25%败方分红",
             )
 
+        if pred_fb_action == "hold":
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=1.3,
+                reason=str((pred_fb or {}).get("reason") or f"预测器判定当前已领先/暂缓，收手阈值 {dyn_cap:,}"),
+            )
+
         if snap.is_leading:
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
@@ -1108,6 +1225,19 @@ def plan_next_instruction(
                 dynamic_bid_cap=dyn_cap,
                 wait_seconds=1.5,
                 reason="本局 5 次出价机会已用完，等待结算",
+            )
+
+        if (
+            pred_fb is not None
+            and isinstance(obs.predictor_decision, dict)
+            and obs.predictor_decision.get("committed") is False
+            and pred_fb_action == "bid"
+        ):
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=0.5,
+                reason="等待预测器终局出价决策确认（committed=False）",
             )
 
         if bid_cooldown_remaining > 0:
@@ -1140,6 +1270,19 @@ def plan_next_instruction(
             )
 
         if next_bid <= dyn_cap:
+            # 预测器 timing 门控（如博弈后手/留 3 次给收尾窗，在 fire_at_s_left 前暂不出价）
+            if pred_fb is not None:
+                hold_timing, timing_reason = _should_hold_for_timing(
+                    pred_fb.get("timing"), obs.countdown_sec
+                )
+                if hold_timing:
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        dynamic_bid_cap=dyn_cap,
+                        wait_seconds=0.45,
+                        reason=f"终局出价时机等待：{timing_reason}",
+                    )
+
             # 策略优先级：先确保赚钱（next_bid <= dyn_cap）；倒计时 >= 5s 时若场上有卡芙卡且卡芙卡尚未出价，
             # 遵循「卡妈不动我不动」暂不出价；卡芙卡一旦出价或倒计时进入 5s 内，立即按收益/追拍果断跟进（不等最后一秒）
             in_final_5s = obs.countdown_sec is not None and obs.countdown_sec < 5
@@ -1158,14 +1301,17 @@ def plan_next_instruction(
                 if (not in_final_5s and snap.kafka_seat is not None and snap.kafka_has_bid)
                 else ("[5秒内纯按收益追拍]" if in_final_5s else "")
             )
+            eff_btn = pred_rec_btn if pred_rec_btn in ("min_bid", "confirm_bid") else "min_bid"
+            btn_desc = "直接点确认出价" if eff_btn == "confirm_bid" else "执行最低出价+确认"
             return ActionInstruction(
                 command=CommandType.SUBMIT_MIN_BID,
-                target_text="最低出价",
-                target_area="终局-最低出价按钮",
+                target_text="确认出价" if eff_btn == "confirm_bid" else "最低出价",
+                target_area="终局-确认出价按钮" if eff_btn == "confirm_bid" else "终局-最低出价按钮",
                 dynamic_bid_cap=dyn_cap,
                 wait_seconds=1.0,
                 cooldown_seconds=1.5,
-                reason=f"{kafka_tag}{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），执行最低出价+确认",
+                recommended_button=eff_btn,
+                reason=f"{kafka_tag}{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），{btn_desc}",
             )
 
         return ActionInstruction(
