@@ -12,7 +12,9 @@
   "risk": [
     "automation",
     "ocr",
-    "network"
+    "network",
+    "filesystem",
+    "process"
   ],
   "compatibility": {
     "minAppVersion": "2.6.1",
