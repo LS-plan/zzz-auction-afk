@@ -56,20 +56,13 @@ def catalog_sizes() -> tuple[tuple[int, int], ...]:
 
 
 @lru_cache(maxsize=1)
-def price_index() -> tuple[dict[tuple[str | None, str, tuple[int, int]], tuple[int, float, int]],
-                           dict[str, tuple[float, float]]]:
-    items = catalog_items()
-    if not items:
-        return {}, {}
+def price_index() -> dict[tuple[str | None, str, tuple[int, int]], tuple[int, int]]:
     values: dict[tuple[str | None, str, tuple[int, int]], list[int]] = defaultdict(list)
-    cell_prices: dict[str, list[float]] = defaultdict(list)
-    for item in items:
+    for item in catalog_items():
         category, quality, size, value = item['category'], item['quality'], item['size'], item['value']
         values[(category, quality, size)].append(value)
         values[(None, quality, size)].append(value)
-        cell_prices[quality].append(value / item['cells'])
-    return ({key: (min(prices), mean_without_high_outliers(prices), max(prices)) for key, prices in values.items()},
-            {key: (mean_without_high_outliers(prices), max(prices)) for key, prices in cell_prices.items()})
+    return {key: (min(prices), max(prices)) for key, prices in values.items()}
 
 
 def mean_without_high_outliers(prices: list[int] | list[float]) -> float:
@@ -88,37 +81,6 @@ def occupied_cells(item: dict[str, Any]) -> set[tuple[int, int]]:
     top, left = item['row'], item['col']
     return {(r, c) for r in range(top, top + (item.get('height') or 1))
             for c in range(left, left + (item.get('width') or 1))}
-
-
-def miyabi_gaps(snapshot: dict[str, Any]) -> list[list[int]]:
-    """找下方还有已见藏品、且横纵都被已见轮廓夹住的无信息格。"""
-    context = snapshot.get('miyabi') or {}
-    if set(context.get('visible_skill_ranks', [])) != {'A', 'B', 'C'}:
-        return []
-    if {'S', 'Z'} <= set(context['excluded_ranks']):
-        return []
-    board = snapshot.get('board') or {}
-    outlines = set()
-    occupied = {tuple(cell) for cell in board.get('visible_cells', [])}
-    occupied.update(tuple(cell) for cell in board.get('occluded_cells', []))
-    for item in board.get('items', []):
-        cells = occupied_cells(item)
-        occupied.update(cells)
-        if item.get('kind') == 'outline':
-            outlines.update(cells)
-    last_row = max((r for r, _ in outlines), default=0)
-    columns = board.get('columns', 0)
-    result = []
-    for r in range(2, last_row):
-        for c in range(2, columns):
-            if (r, c) in occupied:
-                continue
-            if (any((r, k) in outlines for k in range(1, c))
-                    and any((r, k) in outlines for k in range(c + 1, columns + 1))
-                    and any((k, c) in outlines for k in range(1, r))
-                    and any((k, c) in outlines for k in range(r + 1, last_row + 1))):
-                result.append([r, c])
-    return result
 
 
 def role_valuation_constraints(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -824,8 +786,6 @@ def estimate_from_board(snapshot: dict[str, Any]) -> dict[str, Any] | None:
     matched_cells: set[tuple[int, int]] = set()
     matched_count = 0
     unmatched_count = 0
-    visible_floor = 0
-    size_prices, _ = price_index()
 
     for item in items:
         cells = occupied_cells(item)
@@ -838,12 +798,6 @@ def estimate_from_board(snapshot: dict[str, Any]) -> dict[str, Any] | None:
             continue
         matched_cells.update(cells)
         matched_count += 1
-        if item.get('kind') == 'outline' and item.get('width') and item.get('height'):
-            size = tuple(sorted((item['width'], item['height'])))
-            price_range = size_prices.get((item.get('category'), item.get('quality'), size))
-            if price_range:
-                visible_floor += price_range[0]
-
         # 按 (quality, category, cells) 分桶
         bucket_groups: dict[tuple[str, str, int], list[int]] = defaultdict(list)
         for entry in candidates:
@@ -1022,7 +976,6 @@ def estimate_from_board(snapshot: dict[str, Any]) -> dict[str, Any] | None:
         'catalog_maximum': strict_high,
         'strict_low': strict_low,
         'strict_high': strict_high,
-        'visible_item_floor': visible_floor,
         'conflict': conflict,
         'basis': '｜'.join(basis_parts),
         'source': source,

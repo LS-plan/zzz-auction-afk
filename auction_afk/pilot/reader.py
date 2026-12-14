@@ -27,7 +27,6 @@ PHASES = {
 VENUES = ('大众场', '新贵场', '富豪场')
 VENUE_X = (492, 961, 1424)
 CLUE_PHASES = {'CLUE_PURCHASE', 'PUBLIC_CLUE', 'CLUE_AUCTION'}
-IN_MATCH = CLUE_PHASES | {'FINAL_AUCTION', 'SETTLEMENT'}
 AUCTION_CLOCK = (925, 73, 991, 119)
 AUCTION_BALANCE = (1562, 62, 1707, 100)
 FINAL_MINIMUM_BUTTON = (1232, 1004, 1425, 1055)
@@ -389,17 +388,6 @@ class ScreenReader:
 
     def blocks_background_click(self, rgb: MatLike) -> bool:
         return modal_ribbon(normalized_frame(rgb))
-
-    def read_room_error(self, rgb: MatLike) -> dict[str, Any] | None:
-        """Block incomplete room notices too. Only the precise one has an ack."""
-        if rgb is None or not rgb.size:
-            return None
-        try:
-            frame = rgb if rgb.shape[:2] == (1080, 1920) else normalized_frame(rgb)
-        except ValueError:
-            return None
-        prompt = self._read_interrupt(normalized_frame(frame)) if modal_ribbon(frame) else None
-        return prompt if prompt and prompt['notice'].startswith(('房间出现问题', '对局已结束')) else None
 
     @staticmethod
     def _clue_selected_tab(frame: MatLike) -> str | None:
