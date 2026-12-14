@@ -32,6 +32,10 @@ class CommandType(str, Enum):
     SKIP_CLUE_STAGE = "skip_clue_stage"
     CONFIRM_CLUE_SKIP = "confirm_clue_skip"
     BID_CLUE_AUCTION = "bid_clue_auction"
+    TRIGGER_EARLY_AUCTION = "trigger_early_auction"
+    CONFIRM_EARLY_AUCTION = "confirm_early_auction"
+    DISMISS_IN_MATCH_POPUP = "dismiss_in_match_popup"
+    DISMISS_PLAYER_DETAIL = "dismiss_player_detail"
     SUBMIT_MIN_BID = "submit_min_bid"
     HOLD_OR_EAT_DIVIDEND = "hold_or_eat_dividend"
     CONFIRM_SETTLEMENT_NEXT = "confirm_settlement_next"
@@ -425,6 +429,7 @@ def parse_shop_clue_cards_from_ocr(
     expired_tokens = ("已结束", "竞拍结束", "已成交", "已流拍")
     purchased_tokens = ("已购买", "已获得")
     disabled_tokens = ("已达上限", "已购买", "已获得", "售罄")
+    leading_tokens = ("已领先", "当前已是最高", "已是最高", "最高出价")
 
     for slot, y0, y1 in _SLOT_Y_BANDS_1080:
         band = sorted(
@@ -438,8 +443,12 @@ def parse_shop_clue_cards_from_ocr(
         is_disabled = False
         is_expired = False
         is_purchased = False
+        is_leading_ocr = False
         mid_y = y0 + (y1 - y0) * 0.56
         for cx, cy, txt in band:
+            if any(lt in txt for lt in leading_tokens):
+                is_leading_ocr = True
+                continue
             if any(et in txt for et in expired_tokens):
                 is_expired = True
                 is_disabled = True
@@ -474,7 +483,7 @@ def parse_shop_clue_cards_from_ocr(
                     slot=slot,
                     text=desc,
                     cost=cost_val if cost_val is not None else 1_000,
-                    is_leading=(slot in lead_set),
+                    is_leading=(slot in lead_set or is_leading_ocr),
                     disabled=is_disabled,
                     expired=is_expired,
                     purchased=is_purchased,
@@ -506,7 +515,21 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     if m_rd:
         round_num = int(m_rd.group(1))
 
-    # 1. 二次确认弹窗：战利品选物未选确认 vs 放弃线索确认
+    # 0. 局内弹窗 / 误点头像玩家详情 / 提前抢拍金色横幅（必须在 FINAL_BID/UNKNOWN 之前识别，杜绝误判退局）
+    if any(k in joined for k in ("当前已是最高出价", "已达出价上限")) and any(
+        k in joined for k in ("确定", "确认")
+    ):
+        return "IN_MATCH_CONFIRM_POPUP", round_num
+
+    if any(k in joined for k in ("玩家详情", "更多操作")) or re.search(
+        r"UID\s*[:：]", joined, re.IGNORECASE
+    ):
+        return "PLAYER_DETAIL_POPUP", round_num
+
+    if any(k in joined for k in ("抢拍者", "即将进入终拍", "即将进入最终拍卖")):
+        return "EARLY_RUSH_BANNER", round_num
+
+    # 1. 二次确认弹窗：战利品选物未选确认 vs 提前竞拍确认 vs 放弃线索确认
     if (
         "取消" in joined
         and any(k in joined for k in ("确认", "确定"))
@@ -514,6 +537,8 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     ):
         if any(k in joined for k in ("未选择", "研究站", "仓库", "转化为竞拍硬币")):
             return "REWARD_CONFIRM_MODAL", 4
+        if any(k in joined for k in ("提前竞拍", "提前拍卖", "抢拍", "进入终拍", "进入最终拍卖")):
+            return "EARLY_RUSH_CONFIRM_MODAL", round_num
         if any(k in joined for k in ("未购买", "放弃", "跳过", "线索", "继续")):
             return "CLUE_CONFIRM_MODAL", round_num
 
@@ -922,6 +947,28 @@ def should_accept_match_popup(
     )
 
 
+def _should_trigger_early_auction(
+    obs: FrameObservation,
+    strategy: str,
+) -> tuple[bool, str]:
+    """判断 R2+ 阶段预测器是否推荐触发「提前竞拍」（early_auction.action == 'rush'）。"""
+    if strategy != "predictor_smart_play":
+        return False, ""
+    if obs.early_bid_triggered or obs.round_num < 2:
+        return False, ""
+    dec = obs.predictor_decision
+    if not isinstance(dec, dict) or not dec.get("ready"):
+        return False, ""
+    if dec.get("committed") is False:
+        return False, ""
+    ea = dec.get("early_auction")
+    if not isinstance(ea, dict):
+        return False, ""
+    if str(ea.get("action") or "").strip().lower() != "rush":
+        return False, ""
+    return True, str(ea.get("reason") or "预测器建议提前竞拍")
+
+
 def plan_next_instruction(
     obs: FrameObservation,
     strategy: str,
@@ -1001,6 +1048,37 @@ def plan_next_instruction(
             reason=f"选人界面：{'点选' + agent_cn + '并' if agent_cn else ''}确认进入对局",
         )
 
+    if obs.phase == "IN_MATCH_CONFIRM_POPUP":
+        return ActionInstruction(
+            command=CommandType.DISMISS_IN_MATCH_POPUP,
+            target_text="确定",
+            wait_seconds=0.8,
+            reason="局内提示弹窗（当前已是最高出价/已达出价上限）：点击「确定」关闭并保持在局内",
+        )
+
+    if obs.phase == "PLAYER_DETAIL_POPUP":
+        return ActionInstruction(
+            command=CommandType.DISMISS_PLAYER_DETAIL,
+            target_text="关闭",
+            wait_seconds=0.8,
+            reason="检测到误点头像弹出的「玩家详情」弹窗：点击关闭/空白处返回局内",
+        )
+
+    if obs.phase == "EARLY_RUSH_BANNER":
+        return ActionInstruction(
+            command=CommandType.WAIT,
+            wait_seconds=0.8,
+            reason="检测到提前抢拍金色横幅（即将进入终拍）：原地等待过渡完成",
+        )
+
+    if obs.phase == "EARLY_RUSH_CONFIRM_MODAL":
+        return ActionInstruction(
+            command=CommandType.CONFIRM_EARLY_AUCTION,
+            target_text="确认",
+            wait_seconds=1.0,
+            reason=f"第{obs.round_num or '?'}回合提前竞拍二次确认弹窗：点击「确认」",
+        )
+
     if obs.phase == "CLUE_CONFIRM_MODAL":
         return ActionInstruction(
             command=CommandType.CONFIRM_CLUE_SKIP,
@@ -1023,7 +1101,7 @@ def plan_next_instruction(
                 reason=f"第{obs.round_num or '?'}回合已点击继续，等待其他玩家确认中",
             )
 
-        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI / 探盘决策购买最优线索卡（不依赖继续按钮亮暗！）
+        # 预测器智能联动：本回合尚未购买线索时，优先按 EVSI / 探盘决策购买最优线索卡（买完后再评估是否提前竞拍）
         if (
             strategy == "predictor_smart_play"
             and enable_clue_buy_ai
@@ -1067,6 +1145,18 @@ def plan_next_instruction(
                     reason=f"第{obs.round_num or '?'}回合等待预测器完成线索评估（暂不跳过）",
                 )
 
+        # 顺序执行：本回合买完线索（或无需买线索）后，R2+ 检查预测器是否建议「提前竞拍」
+        want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+        if want_rush:
+            return ActionInstruction(
+                command=CommandType.TRIGGER_EARLY_AUCTION,
+                target_text="提前竞拍",
+                target_area="局内-提前竞拍按钮",
+                wait_seconds=0.9,
+                cooldown_seconds=2.5,
+                reason=f"第{obs.round_num}回合线索阶段完成后触发提前竞拍：{rush_reason}",
+            )
+
         if not obs.continue_btn_enabled:
             return ActionInstruction(
                 command=CommandType.WAIT,
@@ -1107,47 +1197,74 @@ def plan_next_instruction(
                 )
             action = str(ca.get("action") or "skip")
             slot = int(ca.get("slot") or 0)
+            if action == "bid_slot" and slot in (1, 2, 3):
+                card = next((c for c in obs.shop_clues if c.slot == slot), None)
+                if not (
+                    ca.get("expired")
+                    or (
+                        card is not None
+                        and (card.expired or card.is_leading or card.purchased or card.disabled)
+                    )
+                ):
+                    hold_timing, timing_reason = _should_hold_for_timing(
+                        ca.get("timing"), obs.countdown_sec
+                    )
+                    if hold_timing:
+                        return ActionInstruction(
+                            command=CommandType.WAIT,
+                            wait_seconds=0.45,
+                            reason=f"第{obs.round_num or '?'}回合线索抢拍时机等待：{timing_reason}",
+                        )
+                    if bid_cooldown_remaining > 0:
+                        return ActionInstruction(
+                            command=CommandType.WAIT,
+                            wait_seconds=min(0.9, bid_cooldown_remaining),
+                            reason=f"线索抢拍防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
+                        )
+                    explore_tag = "[低价探盘]" if ca.get("auction_explore_pick") else ""
+                    return ActionInstruction(
+                        command=CommandType.BID_CLUE_AUCTION,
+                        slot=slot,
+                        target_text="竞价",
+                        target_area=f"局内-线索卡位{slot}购买",
+                        wait_seconds=1.0,
+                        cooldown_seconds=2.2,
+                        reason=f"第{obs.round_num or '?'}回合线索抢拍{explore_tag}：{ca.get('reason', f'竞价卡位#{slot}')}",
+                    )
+                # 卡位已结束/已领先/已获拍时，检查是否顺接提前竞拍
+                want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+                if want_rush:
+                    return ActionInstruction(
+                        command=CommandType.TRIGGER_EARLY_AUCTION,
+                        target_text="提前竞拍",
+                        target_area="局内-提前竞拍按钮",
+                        wait_seconds=0.9,
+                        cooldown_seconds=2.5,
+                        reason=f"第{obs.round_num}回合线索抢拍完成后触发提前竞拍：{rush_reason}",
+                    )
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    wait_seconds=0.8,
+                    reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束/已领先/已获拍，禁止点击",
+                )
+
+            # 抢拍已领先或放弃加价后，R2+ 顺序检查是否触发提前竞拍
+            want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+            if want_rush:
+                return ActionInstruction(
+                    command=CommandType.TRIGGER_EARLY_AUCTION,
+                    target_text="提前竞拍",
+                    target_area="局内-提前竞拍按钮",
+                    wait_seconds=0.9,
+                    cooldown_seconds=2.5,
+                    reason=f"第{obs.round_num}回合线索抢拍完成后触发提前竞拍：{rush_reason}",
+                )
+
             if action == "hold_leading":
                 return ActionInstruction(
                     command=CommandType.WAIT,
                     wait_seconds=1.0,
                     reason=str(ca.get("reason") or f"线索拍卖卡位#{slot}已领先，静默等待倒计时"),
-                )
-            if action == "bid_slot" and slot in (1, 2, 3):
-                card = next((c for c in obs.shop_clues if c.slot == slot), None)
-                if ca.get("expired") or (
-                    card is not None
-                    and (card.expired or card.is_leading or card.purchased or card.disabled)
-                ):
-                    return ActionInstruction(
-                        command=CommandType.WAIT,
-                        wait_seconds=0.8,
-                        reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束/已领先/已获拍，禁止点击",
-                    )
-                hold_timing, timing_reason = _should_hold_for_timing(
-                    ca.get("timing"), obs.countdown_sec
-                )
-                if hold_timing:
-                    return ActionInstruction(
-                        command=CommandType.WAIT,
-                        wait_seconds=0.45,
-                        reason=f"第{obs.round_num or '?'}回合线索抢拍时机等待：{timing_reason}",
-                    )
-                if bid_cooldown_remaining > 0:
-                    return ActionInstruction(
-                        command=CommandType.WAIT,
-                        wait_seconds=min(0.9, bid_cooldown_remaining),
-                        reason=f"线索抢拍防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
-                    )
-                explore_tag = "[低价探盘]" if ca.get("auction_explore_pick") else ""
-                return ActionInstruction(
-                    command=CommandType.BID_CLUE_AUCTION,
-                    slot=slot,
-                    target_text="竞价",
-                    target_area=f"局内-线索卡位{slot}购买",
-                    wait_seconds=1.0,
-                    cooldown_seconds=2.2,
-                    reason=f"第{obs.round_num or '?'}回合线索抢拍{explore_tag}：{ca.get('reason', f'竞价卡位#{slot}')}",
                 )
             return ActionInstruction(
                 command=CommandType.WAIT,
@@ -1162,6 +1279,16 @@ def plan_next_instruction(
         )
 
     if obs.phase == "CLUE_WAIT":
+        want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+        if want_rush:
+            return ActionInstruction(
+                command=CommandType.TRIGGER_EARLY_AUCTION,
+                target_text="提前竞拍",
+                target_area="局内-提前竞拍按钮",
+                wait_seconds=0.9,
+                cooldown_seconds=2.5,
+                reason=f"第{obs.round_num}回合公共线索等待阶段触发提前竞拍：{rush_reason}",
+            )
         return ActionInstruction(
             command=CommandType.WAIT,
             wait_seconds=1.2,

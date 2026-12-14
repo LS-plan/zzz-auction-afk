@@ -3,7 +3,8 @@
 设计原则：
 1. 仅访问本机 127.0.0.1，标准库 urllib 实现，零额外三方依赖。
 2. `push_async`: 独立守护线程异步推送采信锚点，按服务端 `recommended_interval_sec` 自适应伸缩频率。
-3. `request_decision`: 决策节点（线索购买 / 线索抢拍 / 终局竞拍）同步拉取结构化决策（超时 0.85s），
+3. `request_decision`: 决策节点（线索购买 / 线索抢拍 / 终局竞拍）同步拉取结构化决策（超时 1.8s，
+   请求体携带 `wait_ms=400` 避免服务端阻塞，遇到 `busy=True` 或偶发超时优先复用 3s 内同回合缓存），
    可附带 1280x720 压缩 JPEG 帧，使预测器即使在游戏处于后台遮挡态也能完成完整 12×10 盘面+349图鉴解析。
 4. 预测器离线或超时时静默返回 None，由一条龙平滑降级至 ref_min 保底策略，绝不中断挂机。
 5. 预测器在线但尚未封测激活时（健康检查 `requires_activation` 或决策接口 403），置位
@@ -16,6 +17,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -46,6 +48,19 @@ def _is_activation_error(exc: BaseException) -> bool:
     except Exception:
         return False
     return bool(isinstance(body, dict) and body.get("requires_activation"))
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """判断异常是否为瞬时超时（socket.timeout / TimeoutError），绝不等同于预测器离线。"""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        if reason is not None and "timed out" in str(reason).lower():
+            return True
+    return "timed out" in str(exc).lower()
 
 
 def encode_frame_jpeg_b64(screen_rgb: np.ndarray | None, quality: int = 78) -> str | None:
@@ -85,10 +100,16 @@ class PredictorBridgeClient:
         self.min_interval_sec = min_interval_sec
         self.last_trust_demand_pct: float = 35.0
         self.last_decision: dict[str, Any] | None = None
+        self.last_decision_ts: float = 0.0
         self.last_rtt_ms: float = 0.0
         self.is_online: bool = False
         self.requires_activation: bool = False
         self.server_needs_frame: bool | None = None
+        self.last_status: str = "idle"
+        self.last_busy: bool = False
+        self.last_cache_reused: bool = False
+        self._consecutive_conn_failures: int = 0
+        self._offline_failure_threshold: int = 3
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
         self._spawned_proc: subprocess.Popen[Any] | None = None
@@ -291,9 +312,40 @@ class PredictorBridgeClient:
             "health": health,
         }
 
+    def _record_connection_failure(self) -> None:
+        """仅在连续 3 次真正连接失败（ConnectionRefused/不可达）后才判定离线。"""
+        self._consecutive_conn_failures += 1
+        if self._consecutive_conn_failures >= self._offline_failure_threshold:
+            self.is_online = False
+            self.last_status = "offline"
+        else:
+            self.last_status = "conn_error_transient"
+
+    def _get_reusable_cached_decision(
+        self,
+        phase: str,
+        round_num: int,
+        max_age_sec: float = 3.0,
+    ) -> dict[str, Any] | None:
+        """在预测器繁忙/瞬时超时时，复用 3.0s 内同阶段同回合的有效决策缓存。"""
+        dec = self.last_decision
+        if not isinstance(dec, dict) or not dec.get("ready"):
+            return None
+        if self.last_decision_ts <= 0.0 or (time.monotonic() - self.last_decision_ts) > max_age_sec:
+            return None
+        if str(dec.get("phase") or "") != str(phase or ""):
+            return None
+        if int(dec.get("round_num") or 0) != int(round_num or 0):
+            return None
+        reused = dict(dec)
+        reused["cached"] = True
+        reused["busy"] = True
+        return reused
+
     def apply_server_feedback(self, data: dict[str, Any]) -> None:
         """按 Predictor 返回的 recommended_interval_sec 动态伸缩采信推送频率（0.25s~3.0s）。"""
         self.is_online = True
+        self._consecutive_conn_failures = 0
         rec = data.get("recommended_interval_sec")
         if rec is not None:
             try:
@@ -309,8 +361,9 @@ class PredictorBridgeClient:
         if "needs_frame" in data:
             self.server_needs_frame = bool(data.get("needs_frame"))
         dec = data.get("decision")
-        if isinstance(dec, dict):
+        if isinstance(dec, dict) and dec.get("ready"):
             self.last_decision = dec
+            self.last_decision_ts = time.monotonic()
 
     def check_health(self, timeout_sec: float = 0.25) -> dict[str, Any] | None:
         """快速探活本地预测器服务端，返回服务状态或 None。"""
@@ -320,11 +373,15 @@ class PredictorBridgeClient:
                 raw = resp.read().decode("utf-8", errors="ignore")
                 if raw:
                     data = json.loads(raw)
+                    self._consecutive_conn_failures = 0
                     self.is_online = bool(data.get("ok"))
                     self.requires_activation = bool(data.get("requires_activation"))
                     return data
-        except Exception:
-            self.is_online = False
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                self.is_online = False
+            elif not _is_timeout_error(exc):
+                self._record_connection_failure()
         return None
 
     def request_decision(
@@ -332,16 +389,22 @@ class PredictorBridgeClient:
         payload: dict[str, Any],
         *,
         screen_rgb: np.ndarray | None = None,
-        timeout_sec: float = 0.85,
+        timeout_sec: float = 1.8,
     ) -> dict[str, Any] | None:
         """同步推送采信数据（含可选截屏）并立即获取预测器决策 JSON。"""
         req_payload = dict(payload)
         req_payload["request_decision"] = True
+        if req_payload.get("wait_ms") is None:
+            req_payload["wait_ms"] = 400
         if screen_rgb is not None:
             b64 = encode_frame_jpeg_b64(screen_rgb)
             if b64:
                 req_payload["frame_jpeg_b64"] = b64
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+        req_phase = str(req_payload.get("phase") or "")
+        req_round = int(req_payload.get("round_num") or 0)
+        self.last_busy = False
+        self.last_cache_reused = False
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(
@@ -356,17 +419,48 @@ class PredictorBridgeClient:
                 if raw:
                     data = json.loads(raw)
                     self.requires_activation = False
+                    self._consecutive_conn_failures = 0
+                    self.is_online = True
+                    is_busy = bool(data.get("busy"))
+                    self.last_busy = is_busy
                     self.apply_server_feedback(data)
                     self._last_sent_ts = time.monotonic()
                     dec = data.get("decision")
+                    if isinstance(dec, dict) and dec.get("ready"):
+                        self.last_status = "busy" if is_busy else "ok"
+                        if is_busy and dec.get("stale"):
+                            self.last_cache_reused = True
+                        return dec
+                    if is_busy:
+                        self.last_status = "busy"
+                        cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
+                        if cached is not None:
+                            self.last_cache_reused = True
+                            return cached
+                        return dec if isinstance(dec, dict) else None
+                    self.last_status = "not_ready"
                     return dec if isinstance(dec, dict) else None
         except Exception as exc:
             self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if _is_activation_error(exc):
                 self.is_online = True
                 self.requires_activation = True
-            else:
+                self._consecutive_conn_failures = 0
+                self.last_status = "activation_required"
+            elif isinstance(exc, urllib.error.HTTPError):
                 self.is_online = False
+                self.requires_activation = False
+                self.last_status = "http_error"
+            elif _is_timeout_error(exc):
+                # 单次或偶发超时绝不置 is_online=False，优先复用 3s 内同回合缓存
+                self.last_busy = True
+                self.last_status = "timeout"
+                cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
+                if cached is not None:
+                    self.last_cache_reused = True
+                    return cached
+            else:
+                self._record_connection_failure()
         return None
 
     def push_async(
@@ -397,17 +491,22 @@ class PredictorBridgeClient:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=1.2 if force else 0.35) as resp:
+                with urllib.request.urlopen(req, timeout=1.8 if force else 0.8) as resp:
                     raw = resp.read().decode("utf-8", errors="ignore")
                     if raw:
                         self.requires_activation = False
+                        self._consecutive_conn_failures = 0
                         self.apply_server_feedback(json.loads(raw))
             except Exception as exc:
                 if _is_activation_error(exc):
                     self.is_online = True
                     self.requires_activation = True
-                else:
+                    self._consecutive_conn_failures = 0
+                elif isinstance(exc, urllib.error.HTTPError):
                     self.is_online = False
+                    self.requires_activation = False
+                elif not _is_timeout_error(exc):
+                    self._record_connection_failure()
             finally:
                 self._inflight = False
 

@@ -91,11 +91,15 @@ class AuctionAfkApp(ZApplication):
         self.completed_matches: int = 0
         self._match_seq: int = 1
         self._match_dirty: bool = False
+        self.in_match: bool = False
+        self._active_round: int = 0
+        self._last_full_texts: list[str] = []
         self.match_clue_auction_bids: dict[int, int] = {}
         self.match_final_bids: int = 0
         self.agent_switch_done: bool = False
         self.agent_switch_attempts: int = 0
         self.early_bid_triggered: bool = False
+        self.last_early_rush_click_ts: float = 0.0
         self.match_kafka_seat: int | None = None
         self.match_click_ts: float = 0.0
         self.match_ready_clicked: bool = False
@@ -137,10 +141,13 @@ class AuctionAfkApp(ZApplication):
         if self._match_dirty:
             self._match_seq += 1
             self._match_dirty = False
+        self.in_match = False
+        self._active_round = 0
         self.match_clue_auction_bids.clear()
         self.match_final_bids = 0
         self.settlement_recorded_for_match = False
         self.early_bid_triggered = False
+        self.last_early_rush_click_ts = 0.0
         self.match_kafka_seat = None
         self.match_ready_clicked = False
         self.saw_match_popup = False
@@ -329,13 +336,184 @@ class AuctionAfkApp(ZApplication):
                 f"{('| ' + extra) if extra else ''} | OCR=[{sample}]"
             )
 
+    def _has_in_match_anchors(self, full_texts: list[str]) -> bool:
+        """判断当前帧是否仍包含局内锚点文本，防止局内弹窗或过渡帧触发误按 ESC 退局。"""
+        if not full_texts:
+            return False
+        joined = " ".join(full_texts)
+        anchors = (
+            "第1回合",
+            "第2回合",
+            "第3回合",
+            "第4回合",
+            "参考估值",
+            "已有线索",
+            "提前竞拍",
+            "本轮已购",
+            "线索购买",
+            "线索拍卖",
+            "抢拍阶段",
+            "抢拍者",
+            "公共线索",
+            "盲盒",
+            "我的出价",
+            "最低出价",
+            "1P",
+            "2P",
+            "3P",
+            "4P",
+        )
+        return any(a in joined for a in anchors)
+
+    def _is_slot_unclickable_for_auction(
+        self,
+        obs: FrameObservation,
+        slot: int,
+    ) -> tuple[bool, str]:
+        """点击抢拍卡位前二次校验：若卡位已领先/已是最高出价/已获拍/已结束，严禁重复点击。"""
+        card = next((c for c in obs.shop_clues if c.slot == slot), None)
+        if card is not None:
+            if card.is_leading:
+                return True, f"卡位#{slot}已领先，跳过重复竞价"
+            if card.purchased:
+                return True, f"卡位#{slot}已购买/已获得，跳过点击"
+            if card.expired or card.disabled:
+                return True, f"卡位#{slot}已结束/不可竞价，跳过点击"
+
+        if is_auction_slot_leading(self.last_screenshot, slot):
+            return True, f"卡位#{slot}检测到绿色领先标记，跳过重复竞价"
+
+        # OCR 兜底扫描目标卡位垂直带，拦截「已领先 / 当前已是最高出价 / 已结束 / 已获得」
+        slot_y_bands = {1: (225, 458), 2: (458, 682), 3: (682, 908)}
+        band = slot_y_bands.get(int(slot))
+        if band and self._last_ocr_map:
+            img = self.last_screenshot
+            h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+            sx, sy = REF_W / float(w), REF_H / float(h)
+            y0, y1 = band
+            blocked_tokens = (
+                "已领先",
+                "当前已是最高",
+                "已是最高",
+                "最高出价",
+                "已获得",
+                "已购买",
+                "已结束",
+                "已成交",
+                "已流拍",
+                "竞拍结束",
+                "已达上限",
+            )
+            for text, mrl in self._last_ocr_map.items():
+                s = str(text).strip()
+                if not s or not any(tok in s for tok in blocked_tokens):
+                    continue
+                results = getattr(mrl, "results", None)
+                if not results:
+                    max_r = getattr(mrl, "max", None)
+                    results = [max_r] if max_r is not None else []
+                for res in results:
+                    c = getattr(res, "center", None)
+                    if c is None:
+                        continue
+                    px, py = float(c.x) * sx, float(c.y) * sy
+                    if px >= 1320.0 and y0 <= py < y1:
+                        return True, f"卡位#{slot}OCR检测到「{s}」，禁止重复竞价"
+        return False, ""
+
+    def _handle_in_match_overlay(self, obs: FrameObservation) -> OperationRoundResult | None:
+        """统一处理局内弹窗/误点头像玩家详情/提前抢拍横幅，保持在局内绝不误退。"""
+        if obs.phase == "IN_MATCH_CONFIRM_POPUP":
+            self.unknown_streak = 0
+            self._log_sync("[局内弹窗] 检测到「当前已是最高出价/已达出价上限」弹窗，点击「确定」关闭", force=True)
+            self._click_ocr_or_area(
+                ("确定", "确认"),
+                reuse_ocr_map=self._last_ocr_map,
+                press_time=0.20,
+            )
+            return self.round_wait(status="已关闭局内提示弹窗", wait=0.8)
+
+        if obs.phase == "PLAYER_DETAIL_POPUP":
+            self.unknown_streak = 0
+            self._log_sync("[局内弹窗] 检测到「玩家详情」弹窗，点击关闭/空白区域返回对局", force=True)
+            closed = self._click_ocr_or_area(
+                ("关闭",),
+                reuse_ocr_map=self._last_ocr_map,
+                press_time=0.20,
+            )
+            if not closed:
+                # 右上角安全空白区域（远离左侧 1P~4P 头像与底部按钮）
+                smart_click_point(
+                    self.ctx,
+                    Point(1780, 120),
+                    prefer_bg_virtual=self.config.enable_bg_virtual_click,
+                    press_time=0.18,
+                    target_label="safe_blank:close_player_detail",
+                )
+            return self.round_wait(status="已关闭玩家详情弹窗", wait=0.8)
+
+        if obs.phase == "EARLY_RUSH_BANNER":
+            self.unknown_streak = 0
+            self.early_bid_triggered = True
+            self._log_sync("[局内过渡] 检测到提前抢拍横幅（即将进入终拍），原地等待过渡完成", force=True)
+            return self.round_wait(status="提前抢拍过渡等待终拍", wait=0.8)
+
+        if obs.phase == "EARLY_RUSH_CONFIRM_MODAL":
+            self.unknown_streak = 0
+            self._log_sync("[指令] 提前竞拍二次确认弹窗：点击「确认」", force=True)
+            ok = self._click_ocr_or_area(
+                ("确认", "确定"),
+                reuse_ocr_map=self._last_ocr_map,
+                press_time=0.20,
+            )
+            if ok:
+                self.early_bid_triggered = True
+            return self.round_wait(status="已确认提前竞拍", wait=1.0)
+
+        return None
+
+    def _execute_early_auction(
+        self,
+        obs: FrameObservation,
+        inst: ActionInstruction,
+    ) -> OperationRoundResult:
+        """顺序执行「提前竞拍」按钮点击（含防连点冷却与稳态确认）。"""
+        now = time.monotonic()
+        if now - self.last_early_rush_click_ts < 2.5:
+            return self.round_wait(status="已触发提前竞拍，等待确认弹窗", wait=0.7)
+        rd_key = obs.round_num if obs.round_num > 0 else self._active_round
+        gate_status, held_sec = self._decision_gate.evaluate(
+            ("EARLY_AUCTION", rd_key),
+            obs.countdown_sec,
+            now,
+        )
+        if gate_status == "already_executed":
+            return self.round_wait(status="已执行提前竞拍等待过渡", wait=0.8)
+        if gate_status in ("holding_first", "holding"):
+            return self.round_wait(status="提前竞拍指令稳态确认中", wait=0.5)
+        dwell_tag = f"稳态{held_sec:.1f}s" if held_sec > 0 else f"紧急(余{obs.countdown_sec}s)"
+        self._log_sync(f"[指令]({dwell_tag}) {inst.reason}", force=True)
+        ok = self._click_ocr_or_area(
+            ("提前竞拍",),
+            fallback_area=inst.target_area or "局内-提前竞拍按钮",
+            reuse_ocr_map=self._last_ocr_map,
+            rect_1080=(760, 945, 1140, 1065),
+            press_time=0.20,
+        )
+        if ok:
+            self.last_early_rush_click_ts = time.monotonic()
+        return self.round_wait(status="已点击提前竞拍，等待确认弹窗", wait=0.7)
+
     def _observe_frame(self, *, request_decision: bool = False) -> FrameObservation:
         """感知层：整帧/分区 OCR + 绿勾与按钮亮暗检测 + 12×10 快扫 + 预测器双向联动。"""
         full_texts, ocr_map = self._ocr_roi(None)
         self._last_ocr_map = ocr_map
+        self._last_full_texts = full_texts
         phase, round_num = detect_phase_and_round(full_texts)
 
         if phase == "LOBBY":
+            self.in_match = False
+            self._active_round = 0
             coins = extract_lobby_coins(full_texts)
             equipped = detect_lobby_equipped_agent(full_texts)
             diag_parts = []
@@ -370,6 +548,8 @@ class AuctionAfkApp(ZApplication):
 
         if phase == "SETTLEMENT":
             self._match_dirty = True
+            self.in_match = False
+            self._active_round = 0
             st = parse_settlement_snapshot(full_texts)
             self._log_phase_change(
                 phase,
@@ -380,11 +560,36 @@ class AuctionAfkApp(ZApplication):
             return FrameObservation(phase=phase, round_num=4, settlement=st)
 
         if phase in ("REWARD_SELECT", "REWARD_CONFIRM_MODAL", "COIN_REWARD_POPUP"):
+            self.in_match = False
+            self._active_round = 0
             self._log_phase_change(phase, 4, full_texts)
             return FrameObservation(phase=phase, round_num=4)
 
+        if phase in (
+            "IN_MATCH_CONFIRM_POPUP",
+            "PLAYER_DETAIL_POPUP",
+            "EARLY_RUSH_BANNER",
+            "EARLY_RUSH_CONFIRM_MODAL",
+        ):
+            self._match_dirty = True
+            self.in_match = True
+            if round_num > 0:
+                self._active_round = max(self._active_round, round_num)
+            eff_rd = round_num or self._active_round
+            if phase == "EARLY_RUSH_BANNER":
+                self.early_bid_triggered = True
+            self._log_phase_change(phase, eff_rd, full_texts)
+            return FrameObservation(
+                phase=phase,
+                round_num=eff_rd,
+                early_bid_triggered=self.early_bid_triggered,
+            )
+
         if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
             self._match_dirty = True
+            self.in_match = True
+            if round_num > 0:
+                self._active_round = max(self._active_round, round_num)
             self._decision_gate.on_phase_or_round_change(phase, round_num)
             # 优先从整帧 OCR 的「参考估值 L ~ U」文本提取（避免单行裁剪把左侧硬币图标误读为多余首位数字！）
             ref_min_now, ref_max_now = 0, 0
@@ -588,7 +793,7 @@ class AuctionAfkApp(ZApplication):
                 "plugin_match_seq": self._match_seq,
                 "my_bids_this_round": my_bids_round,
                 "exec_latency_ms": exec_lat_ms,
-                "wait_ms": 600 if request_decision else None,
+                "wait_ms": 400 if request_decision else None,
             }
 
             predictor_decision = None
@@ -602,18 +807,35 @@ class AuctionAfkApp(ZApplication):
                         pred_meta = predictor_decision.get("prediction") or {}
                         cb = predictor_decision.get("clue_buy") or {}
                         ca = predictor_decision.get("clue_auction") or {}
+                        ea = predictor_decision.get("early_auction") or {}
                         fb = predictor_decision.get("final_bid") or {}
                         walk_away = int(fb.get('walk_away_bid') or 0)
                         rem_slots = fb.get('remaining_bid_slots')
                         slots_str = f" 余{rem_slots}次" if rem_slots is not None else ""
                         walk_str = f" 放弃线={walk_away:,}" if walk_away > 0 else ""
+                        ea_str = f" 提前竞拍={ea.get('action')}" if ea else ""
+                        busy_prefix = (
+                            "预测器计算繁忙，复用缓存/等待 | "
+                            if (self._bridge.last_busy or self._bridge.last_cache_reused)
+                            else ""
+                        )
                         log.info(
-                            f"[拍卖挂机][预测器] RTT={self._bridge.last_rtt_ms:.0f}ms "
+                            f"[拍卖挂机][预测器] {busy_prefix}RTT={self._bridge.last_rtt_ms:.0f}ms "
                             f"采信={self._bridge.last_trust_demand_pct:.0f}%({self._bridge.min_interval_sec:.2f}s) | "
                             f"P50={int(pred_meta.get('median_total') or 0):,} "
                             f"买线索={cb.get('action')}#{cb.get('slot', 0)} "
-                            f"抢拍={ca.get('action')}#{ca.get('slot', 0)} "
+                            f"抢拍={ca.get('action')}#{ca.get('slot', 0)}{ea_str} "
                             f"终局={fb.get('action', 'bid')}/{int(fb.get('recommended_cap') or 0):,}{walk_str}{slots_str}"
+                        )
+                    elif self._bridge.last_busy or self._bridge.last_status in ("busy", "timeout"):
+                        log.info(
+                            f"[拍卖挂机][预测器] 预测器计算繁忙，复用缓存/等待 "
+                            f"(RTT={self._bridge.last_rtt_ms:.0f}ms, status={self._bridge.last_status})"
+                        )
+                    elif self._bridge.is_online:
+                        log.info(
+                            f"[拍卖挂机][预测器] 预测器在线但决策尚未就绪 "
+                            f"(RTT={self._bridge.last_rtt_ms:.0f}ms)，等待下一帧"
                         )
                     else:
                         log.warning(
@@ -645,6 +867,9 @@ class AuctionAfkApp(ZApplication):
                 predictor_decision=predictor_decision,
             )
 
+        if phase in ("QUICK_MANUAL", "MAZE_HUB", "ACTIVITY_HUB"):
+            self.in_match = False
+            self._active_round = 0
         self._log_phase_change(phase, round_num, full_texts)
         return FrameObservation(phase=phase, round_num=round_num)
 
@@ -718,6 +943,9 @@ class AuctionAfkApp(ZApplication):
             return self.round_wait(status="等待有效游戏画面", wait=1.5)
 
         obs = self._observe_frame()
+        overlay_res = self._handle_in_match_overlay(obs)
+        if overlay_res is not None:
+            return overlay_res
         if obs.phase == "LOBBY":
             self.unknown_streak = 0
             return self.round_success(status="去大厅匹配")
@@ -752,7 +980,37 @@ class AuctionAfkApp(ZApplication):
         self.unknown_streak += 1
         if self.config.auto_enter_from_world:
             cur_scr = self.check_and_update_current_screen()
-            if cur_scr in ("大世界-普通", "大世界-勘域") or self.unknown_streak >= 2:
+            is_out_of_match = cur_scr in ("大世界-普通", "大世界-勘域", "快捷手册", "空洞") or (
+                bool(cur_scr) and any(k in str(cur_scr) for k in ("大世界", "手册", "空洞"))
+            )
+            if self.in_match or self._active_round > 0:
+                if is_out_of_match:
+                    self.in_match = False
+                    self._active_round = 0
+                    self.unknown_streak = 0
+                    self._log_sync(
+                        f"画面校验({cur_scr})：已离开对局，转入自动导航（F2 -> 作战 -> 迷宫诡域 -> 拍卖大亨）",
+                        force=True,
+                    )
+                    return self.round_success(status="去进入大厅")
+                if self._has_in_match_anchors(self._last_full_texts):
+                    self.unknown_streak = 0
+                    self._log_sync("局内过渡/弹窗画面仍含局内锚点，保持局内等待（禁止ESC）")
+                    return self.round_wait(status="局内过渡等待", wait=0.8)
+                if self.unknown_streak < 15:
+                    self._log_sync(
+                        f"局内画面暂未识别({self.unknown_streak}/15)，保持局内等待（禁止误按ESC）"
+                    )
+                    return self.round_wait(status="局内画面识别等待", wait=1.0)
+                self.in_match = False
+                self._active_round = 0
+                self.unknown_streak = 0
+                self._log_sync(
+                    f"画面校验({cur_scr or '未知界面'})：连续15次无局内锚点，转入自动导航",
+                    force=True,
+                )
+                return self.round_success(status="去进入大厅")
+            elif is_out_of_match or self.unknown_streak >= 2:
                 self.unknown_streak = 0
                 self._log_sync(
                     f"画面校验({cur_scr or '未知界面'})：转入自动导航（逐步ESC回大世界 -> F2 -> 作战 -> 迷宫诡域 -> 拍卖大亨）",
@@ -781,6 +1039,10 @@ class AuctionAfkApp(ZApplication):
             "CLUE_AUCTION",
             "EARLY_BID_CLUES",
             "CLUE_WAIT",
+            "IN_MATCH_CONFIRM_POPUP",
+            "PLAYER_DETAIL_POPUP",
+            "EARLY_RUSH_BANNER",
+            "EARLY_RUSH_CONFIRM_MODAL",
             "FINAL_BID",
             "SETTLEMENT",
             "REWARD_SELECT",
@@ -1112,6 +1374,9 @@ class AuctionAfkApp(ZApplication):
             and self.config.enable_clue_buy_ai
         )
         obs = self._observe_frame(request_decision=want_decision)
+        overlay_res = self._handle_in_match_overlay(obs)
+        if overlay_res is not None:
+            return overlay_res
 
         if obs.phase in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="进入公共线索")
@@ -1180,6 +1445,9 @@ class AuctionAfkApp(ZApplication):
             self._frame_gate.reset()
             return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
 
+        if inst.command == CommandType.TRIGGER_EARLY_AUCTION:
+            return self._execute_early_auction(obs, inst)
+
         if inst.command == CommandType.CONFIRM_CLUE_SKIP:
             self._decision_gate.clear_pending()
             self._log_sync(f"[指令] {inst.reason}", force=True)
@@ -1237,7 +1505,16 @@ class AuctionAfkApp(ZApplication):
     @node_from(from_name="线索抢拍决策", status="进入公共线索")
     @operation_node(name="公共线索等待", node_max_retry_times=180)
     def public_clue_wait(self) -> OperationRoundResult:
-        obs = self._observe_frame(request_decision=False)
+        want_early_decision = (
+            self.config.strategy == "predictor_smart_play"
+            and self.config.enable_predictor_bridge
+            and not self.early_bid_triggered
+            and self._active_round >= 2
+        )
+        obs = self._observe_frame(request_decision=want_early_decision)
+        overlay_res = self._handle_in_match_overlay(obs)
+        if overlay_res is not None:
+            return overlay_res
         if obs.phase == "CLUE_AUCTION":
             return self.round_success(status="进入线索抢拍")
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
@@ -1246,6 +1523,20 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="进入终局")
         if obs.phase not in ("CLUE_WAIT", "EARLY_BID_CLUES"):
             return self.round_success(status="回到检测")
+
+        if obs.phase == "CLUE_WAIT" and obs.round_num >= 2 and not self.early_bid_triggered:
+            inst_wait = plan_next_instruction(
+                obs=obs,
+                strategy=self.config.strategy,
+                arena_key=self.config.effective_arena,
+                base_cap=self.config.base_bid_cap,
+                preferred_agent=self.config.preferred_agent,
+                enable_asset_guard=self.config.enable_asset_guard,
+                enable_ref_floor_boost=self.config.enable_ref_floor_boost,
+                match_wait_seconds=5.0,
+            )
+            if inst_wait.command == CommandType.TRIGGER_EARLY_AUCTION:
+                return self._execute_early_auction(obs, inst_wait)
 
         cur_key = (obs.phase, obs.round_num)
         if cur_key != self.clue_wait_key:
@@ -1304,6 +1595,9 @@ class AuctionAfkApp(ZApplication):
             and self.config.enable_clue_auction_ai
         )
         obs = self._observe_frame(request_decision=want_decision)
+        overlay_res = self._handle_in_match_overlay(obs)
+        if overlay_res is not None:
+            return overlay_res
 
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
             return self.round_success(status="进入下轮线索购买")
@@ -1332,6 +1626,11 @@ class AuctionAfkApp(ZApplication):
         )
 
         if inst.command == CommandType.BID_CLUE_AUCTION:
+            blocked, block_reason = self._is_slot_unclickable_for_auction(obs, inst.slot)
+            if blocked:
+                self._decision_gate.clear_pending()
+                self._log_sync(f"[防重拦截] {block_reason}")
+                return self.round_wait(status=block_reason, wait=0.8)
             slot_cost = next(
                 (c.cost for c in obs.shop_clues if c.slot == inst.slot),
                 0,
@@ -1354,6 +1653,9 @@ class AuctionAfkApp(ZApplication):
                 self.match_clue_auction_bids[obs.round_num] = self.match_clue_auction_bids.get(obs.round_num, 0) + 1
             return self.round_wait(status=f"已竞价卡位#{inst.slot}", wait=inst.wait_seconds)
 
+        if inst.command == CommandType.TRIGGER_EARLY_AUCTION:
+            return self._execute_early_auction(obs, inst)
+
         self._decision_gate.clear_pending()
         self._log_sync(inst.reason)
         return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
@@ -1372,6 +1674,9 @@ class AuctionAfkApp(ZApplication):
             and self.config.enable_predictor_bridge
         )
         obs = self._observe_frame(request_decision=want_decision)
+        overlay_res = self._handle_in_match_overlay(obs)
+        if overlay_res is not None:
+            return overlay_res
 
         if obs.phase == "SETTLEMENT":
             return self.round_success(status="进入结算")

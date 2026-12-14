@@ -94,13 +94,64 @@ def _pre_hover_target(
         return False
 
 
+def _resolve_verified_client_pos(
+    hwnd: int,
+    game_pos: Point,
+    scaled: Point,
+    target_label: str = "",
+) -> tuple[int, int, int, int] | None:
+    """校验客户区尺寸与 DPI 缩放一致性，返回准确的 (cx, cy, client_w, client_h)。"""
+    cx, cy = int(scaled.x), int(scaled.y)
+    client_w, client_h = 0, 0
+    try:
+        rect = win32gui.GetClientRect(hwnd)
+        if isinstance(rect, (tuple, list)) and len(rect) == 4:
+            client_w = int(rect[2]) - int(rect[0])
+            client_h = int(rect[3]) - int(rect[1])
+    except Exception:
+        client_w, client_h = 0, 0
+
+    if client_w <= 0 or client_h <= 0:
+        # 兼容部分测试桩未返回 GetClientRect；仅当显式返回 (0,0,0,0) 且非负越界时才拦截
+        if client_w == 0 and client_h == 0:
+            try:
+                rect = win32gui.GetClientRect(hwnd)
+                if isinstance(rect, (tuple, list)) and len(rect) == 4 and (int(rect[2]) - int(rect[0]) <= 0 or int(rect[3]) - int(rect[1]) <= 0):
+                    log.warning(
+                        f"[拍卖挂机][CLICK] 客户区尺寸无效({client_w}x{client_h})，取消虚拟点击 target={target_label}"
+                    )
+                    return None
+            except Exception:
+                pass
+        return cx, cy, client_w, client_h
+
+    exp_x = max(0, min(client_w - 1, int(round(float(game_pos.x) * client_w / 1920.0))))
+    exp_y = max(0, min(client_h - 1, int(round(float(game_pos.y) * client_h / 1080.0))))
+    tol_x = max(8, int(client_w * 0.02))
+    tol_y = max(8, int(client_h * 0.02))
+    if (
+        cx < 0
+        or cx >= client_w
+        or cy < 0
+        or cy >= client_h
+        or abs(cx - exp_x) > tol_x
+        or abs(cy - exp_y) > tol_y
+    ):
+        log.warning(
+            f"[拍卖挂机][CLICK] DPI/客户区坐标偏差校正 target={target_label or '-'} "
+            f"scaled=({cx},{cy}) -> expected=({exp_x},{exp_y}) client_rect=({client_w}x{client_h})"
+        )
+        cx, cy = exp_x, exp_y
+    return cx, cy, client_w, client_h
+
+
 def _post_virtual_click(
     ctx: ZContext,
     game_pos: Point,
     press_time: float = 0.20,
     target_label: str = "",
 ) -> bool:
-    """后台不抢焦点点击：定位 + WM_MOUSEMOVE + 悬停 45ms + WM_ACTIVATE + 按压 200ms + 抬起滞留 80ms。"""
+    """后台不抢焦点点击：DPI/客户区校验 + 悬停 + 按下前与抬起前双重 SetCursorPos 锚定，防物理鼠标漂移误点头像。"""
     if not _WIN32_AVAILABLE:
         return False
     old_pos: tuple[int, int] | None = None
@@ -115,7 +166,10 @@ def _post_virtual_click(
             log.warning(f"[拍卖挂机][CLICK] 虚拟点击坐标越界 target={target_label} pos1080=({game_pos.x},{game_pos.y})")
             return False
 
-        cx, cy = int(scaled.x), int(scaled.y)
+        resolved = _resolve_verified_client_pos(hwnd, game_pos, scaled, target_label=target_label)
+        if resolved is None:
+            return False
+        cx, cy, client_w, client_h = resolved
         lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
         screen_x, screen_y = win32gui.ClientToScreen(hwnd, (cx, cy))
         eff_press = max(0.20, float(press_time))
@@ -127,15 +181,21 @@ def _post_virtual_click(
 
         win32gui.SendMessage(hwnd, win32con.WM_ACTIVATE, win32con.WA_ACTIVE, 0)
         time.sleep(0.02)
+        # 关键防漂移 1：WM_LBUTTONDOWN 前重新锚定光标，防止悬停期间物理鼠标移动导致 Unity GetCursorPos 偏移
+        win32api.SetCursorPos((screen_x, screen_y))
+        win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lparam)
         win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
         time.sleep(eff_press)
+        # 关键防漂移 2：WM_LBUTTONUP 前再次锚定光标，防止 200ms 按压窗口内物理鼠标移动误点左侧头像弹出「玩家详情」
+        win32api.SetCursorPos((screen_x, screen_y))
+        win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lparam)
         win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
         # 关键：抬起后停留 80ms (~5帧)，保证 Unity 主循环处理 WM_LBUTTONUP 时光标仍在按钮内
         time.sleep(0.08)
         log.info(
             f"[拍卖挂机][CLICK] mode=BG_VIRTUAL target={target_label or '-'} "
-            f"pos1080=({game_pos.x},{game_pos.y}) client=({cx},{cy}) screen=({screen_x},{screen_y}) "
-            f"press={eff_press:.2f}s ok=True"
+            f"pos1080=({game_pos.x},{game_pos.y}) client=({cx},{cy}) rect=({client_w}x{client_h}) "
+            f"screen=({screen_x},{screen_y}) press={eff_press:.2f}s ok=True"
         )
         return True
     except Exception:
