@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QPushButton, QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.app_setting.app_setting_flyout import AppSettingFlyout
@@ -53,6 +53,10 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
             margins=self.card_margins,
         )
         layout.addWidget(self.strategy_opt)
+
+        self.pilot_options = QPushButton("分场领拍设置 · 场次、角色、报价和连续局数", self)
+        self.pilot_options.clicked.connect(self._show_pilot_options)
+        layout.addWidget(self.pilot_options)
 
         self.arena_opt = ComboBoxSettingCard(
             icon="",
@@ -184,12 +188,37 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
                 card.combo_box.setMinimumWidth(155)
                 card.combo_box.setMaximumWidth(215)
 
+        self._strategy_controls = [layout.itemAt(i).widget() for i in range(layout.count())
+                                   if layout.itemAt(i).widget() is not None]
+        self.strategy_opt.value_changed.connect(lambda index, value: self._show_mode(value))
+
+    def _show_mode(self, value: str) -> None:
+        pilot = value == "venue_pilot"
+        for card in self._strategy_controls:
+            if card is self.strategy_opt:
+                continue
+            card.setVisible(pilot if card is self.pilot_options else not pilot)
+
+    def _show_pilot_options(self) -> None:
+        from .pilot.profile import instance_dir
+        from .pilot.setting_interface import AuctionSettingInterface
+        root = self.ctx.get_plugin_data_dir(const.APP_ID)
+        path = instance_dir(root, self.ctx.current_instance_idx) / "settings.yml"
+        dialog = QDialog(self)
+        dialog.setWindowTitle("分场领拍设置")
+        dialog.resize(700, 640)
+        view = AuctionSettingInterface(self.ctx, dialog, settings_path=path)
+        view.on_interface_shown()
+        QVBoxLayout(dialog).addWidget(view)
+        dialog.exec()
+
     def init_config(self) -> None:
         config = self.ctx.run_context.get_config(
             app_id=const.APP_ID,
             instance_idx=self.ctx.current_instance_idx,
             group_id=self.group_id,
         )
+        self._show_mode(config.strategy)
         self.strategy_opt.init_with_adapter(get_prop_adapter(config, "strategy"))
         self.arena_opt.init_with_adapter(get_prop_adapter(config, "arena"))
         self.agent_opt.init_with_adapter(get_prop_adapter(config, "preferred_agent"))

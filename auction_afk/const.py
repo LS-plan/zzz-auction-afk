@@ -27,3 +27,7 @@ ARENA_CLUE_AUCTION_STEPS: dict[str, int] = {
     "upstart": 2_000,
     "tycoon": 5_000,
 }
+
+ARENA_LARGE_STEPS: dict[str, int] = {"public": 100_000, "upstart": 1_000_000, "tycoon": 2_000_000}
+ARENA_DISPLAY_NAMES: dict[str, str] = {"public": "大众场", "upstart": "新贵场", "tycoon": "富豪场"}
+EMPTY_AUCTION_SECONDS = 12
