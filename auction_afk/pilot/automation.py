@@ -7,15 +7,13 @@ from ..const import ARENA_BID_STEPS, ARENA_LARGE_STEPS
 
 from .advice import (FINAL_CONFIRM_SECONDS, LIVE_PHASES, early_confirmation_is_worthwhile, early_fee_ceiling,
                      confirmed_arena, final_bid_cap, public_hud_final, valid_venue_quote)
-from .board import bounds
-from .catalog_valuation import price_index
-from .item_details import DETAIL_CLOSE, item_key
+from .board import DETAIL_CLOSE
 from .reader import SKILLS, VENUES
 from .role_clues import role_name
 from .settings import ENTRY_FEES, VENUE_UNLOCK_FUNDS
 
 
-SETTLEMENT_ACTIONS = ('跳过结算揭示', '结算下一步')
+SETTLEMENT_NEXT = '结算下一步'
 LOOT_ACTIONS = ('带出下一步', '确认折算藏品')
 FINAL_CONFIRM_POINT = (1648, 1030)
 FINAL_SMALL_RAISE_POINT = (1481, 840)
@@ -138,7 +136,6 @@ class Command:
     final_bid: FinalSubmission | None = None
     early_request: EarlyRequest | None = None
     early_dialog: tuple[str, int | None] | None = None
-    inspect_item: tuple[int, int, int, int, str] | None = None
     leading_draft: LeadingDraft | None = None
 
 
@@ -146,12 +143,6 @@ class Command:
 class MatchResult:
     duration_seconds: float | None
     personal_net: int | None
-
-
-def reveal_in_progress(raw: dict[str, Any], known_cells: int) -> bool:
-    # Require a gap of four cells for border and animation artifacts.
-    shown = raw.get('revealed_cells_while_animating')
-    return type(shown) is int and 0 < shown <= known_cells - 4
 
 
 def settlement_revealed(settlement: dict[str, Any]) -> bool:
@@ -204,11 +195,7 @@ class AuctionCycle:
         self.match_started: tuple[str, float] | None = None
         self.settlement_seen: tuple[str, float] | None = None
         self.settlement_changed_at = 0.0
-        self.skipped_reveals: set[str] = set()
         self.exited_settlements: set[str] = set()
-        self.final_board_id: str | None = None
-        self.previous_cell_count = 0
-        self.min_known_cells = 0
         self.verified_settlement: tuple[str, dict[str, Any]] | None = None
         self.previous_settlement: dict[str, Any] | None = None
         self.last_result: MatchResult | None = None
@@ -249,12 +236,6 @@ class AuctionCycle:
         self.stop_reason: str | None = None
         self.completed = False
         self.completion_reason: str | None = None
-        self.detail_request: Command | None = None
-        self.detail_opened_at = 0.0
-        self.detail_seen = False
-        self.detail_stage: tuple[Any, ...] | None = None
-        self.inspected_items: set[tuple[int, int, int, int, str]] = set()
-        self.inspect_match_id: str | None = None
 
     def should_stop(self) -> bool:
         if self.limit and self.count >= self.limit:
@@ -314,9 +295,6 @@ class AuctionCycle:
                     and self.entry_fee_allowed(venue, self.entry_token[5])
                     and self.venue in ('follow', venue))
 
-    def _still_revealing(self, match_id: str, raw: dict[str, Any]) -> bool:
-        return self.final_board_id == match_id and reveal_in_progress(raw, self.min_known_cells)
-
     def settlement_click_point(self, command: Command, fresh: dict[str, Any]) -> tuple[int, int] | None:
         if (fresh.get('phase') != 'SETTLEMENT' or fresh.get('panel') or not fresh.get('next')
                 or fresh.get('settlement_audit_mismatch')):
@@ -327,12 +305,7 @@ class AuctionCycle:
             return None
         match_id = command.token[0]
         result = fresh.get('settlement') or {}
-        if command.name == SETTLEMENT_ACTIONS[0]:
-            if (match_id in self.skipped_reveals or match_id in self.settled or not self._still_revealing(match_id, fresh)
-                    or type(result.get('box_value')) is not int or result['box_value'] < command.token[4]
-                    or result.get('winner_total_cost') != command.token[5] or settlement_revealed(result)):
-                return None
-        elif (command.name != SETTLEMENT_ACTIONS[1] or match_id in self.exited_settlements
+        if (command.name != SETTLEMENT_NEXT or match_id in self.exited_settlements
               or self.verified_settlement != (match_id, result) or not settlement_revealed(result)):
             return None
         return tuple(point)
@@ -396,20 +369,6 @@ class AuctionCycle:
         return bool(round_id in (1, 2, 3, 4) and self.recent == (match_id, round_id, 'CLUE_PURCHASE', '继续')
                     and 0 <= now-self.last_send <= 6)
 
-    def track_item_details(self, raw: dict[str, Any], match_id: str, round_id: int | None, now: float) -> None:
-        request = self.detail_request
-        if request is None:
-            return
-        if request.token[:2] != (match_id, round_id) or raw['phase'] in {
-            'ROUND_TRANSITION', 'EARLY_TRANSITION', 'EARLY_STAGE', 'SETTLEMENT', 'LOOT_SELECTION', 'LOOT_CONFIRM', 'LOBBY',
-        } or (raw['phase'] in LIVE_PHASES and raw['phase'] != request.token[2]):
-            self.detail_request = None
-        elif raw.get('panel') == 'ITEM_DETAILS' and (self.detail_seen or now - self.detail_opened_at < 2.5):
-            self.detail_seen = True
-            raw['item_detail_target'] = request.inspect_item
-        elif self.detail_seen:
-            self.detail_request = None
-
     def awaiting_lobby_transition(self, raw: dict[str, Any], now: float) -> bool:
         phase = raw['phase']
         if self.room_ack_at is not None and self.dismissed_interrupt == '对局已结束':
@@ -452,7 +411,6 @@ class AuctionCycle:
         return False
 
     def leading_draft(self, quote: dict, snapshot: dict) -> LeadingDraft | None:
-        from .venue_learning import prediction_cap
 
         venue = snapshot.get('venue')
         if (not valid_venue_quote(snapshot, quote) or self.lie_flat or self.final_bid_strategy != 'gradual' or snapshot.get('decision_mode') != 'local'
@@ -475,12 +433,8 @@ class AuctionCycle:
                        or not 0 <= row['amount'] < highest for rank, row in enumerate(rows[1:], 2))):
             return None
         cap = final_bid_cap(snapshot)
-        model = snapshot.get('venue_prediction')
-        model_cap = prediction_cap(snapshot, model)
-        if cap is None or (model and model.get('status') == 'active' and model_cap is None and not public_hud_final(snapshot)):
+        if cap is None:
             return None
-        if model_cap is not None:
-            cap = min(cap, model_cap)
         target = highest + min(2, (cap - highest) // step) * step
         if before + step > target:
             return None
@@ -567,13 +521,8 @@ class AuctionCycle:
             return
         if frame_id == watch.first_read_id or now - watch.first_read_at < 0.15:
             return
-        from .venue_learning import prediction_cap
         cap = final_bid_cap(snap)
-        model = snap.get('venue_prediction')
-        model_cap = prediction_cap(snap, model)
-        if (cap is None or minimum > cap
-                or (model and model.get('status') == 'active' and model_cap is None and not public_hud_final(snap))
-                or (model_cap is not None and minimum > model_cap)):
+        if cap is None or minimum > cap:
             self.rejection_watch = None
             return
         key = (watch.match_id, order.remaining_bids)
@@ -602,13 +551,6 @@ class AuctionCycle:
         match_id = snap['match_id']
         round_id = snap['round']
         seconds = raw.get('seconds_left') or 0
-        if phase == 'FINAL_AUCTION' and not raw.get('panel') and snap.get('board'):
-            if self.final_board_id != match_id:
-                self.final_board_id, self.min_known_cells, self.previous_cell_count = match_id, 0, 0
-            count = len({tuple(cell) for cell in snap['board'].get('visible_cells', [])})
-            self.min_known_cells = max(self.min_known_cells, min(count, self.previous_cell_count))
-            self.previous_cell_count = count
-
         if phase in LIVE_PHASES | {'ROUND_TRANSITION', 'EARLY_TRANSITION', 'EARLY_STAGE', 'EARLY_CONFIRM'}:
             if self.match_started is None or self.match_started[0] != match_id:
                 self.match_started = (match_id, now)
@@ -619,7 +561,6 @@ class AuctionCycle:
                 self.settlement_changed_at = now
             ended = self.settlement_seen[1]
             settlement = raw.get('settlement') or {}
-            previous = self.previous_settlement or {}
             ready = (not raw.get('settlement_audit_mismatch') and settlement_revealed(settlement)
                      and settlement == self.previous_settlement)
             if settlement != self.previous_settlement:
@@ -627,15 +568,6 @@ class AuctionCycle:
             self.previous_settlement = settlement
             if match_id not in self.settled:
                 if phase == 'SETTLEMENT' and not ready:
-                    box, old_box, cost = settlement.get('box_value'), previous.get('box_value'), settlement.get('winner_total_cost')
-                    point = raw.get('settlement_next_point')
-                    if (point and not raw.get('settlement_audit_mismatch') and match_id not in self.skipped_reveals
-                            and type(box) is int and type(old_box) is int and box > old_box
-                            and type(cost) is int and cost > 0 and cost == previous.get('winner_total_cost')
-                            and self._still_revealing(match_id, raw)):
-                        cmd = Command(SETTLEMENT_ACTIONS[0], tuple(point), (match_id, round_id, phase, SETTLEMENT_ACTIONS[0], box, cost))
-                        if self.settlement_click_point(cmd, raw) is not None:
-                            return cmd
                     if settlement.get('sold') is False and now - ended >= 7:
                         self.stop_reason = '流拍结算缺少稳定的四席收支，已保留现场记录。'
                     elif now - self.settlement_changed_at >= 30 or now - ended >= 90:
@@ -662,8 +594,7 @@ class AuctionCycle:
 
         def click(name: str, point: tuple[int, int], *revision: Any, paid: bool = False,
                   final_bid: FinalSubmission | None = None, early_request: EarlyRequest | None = None,
-                  early_dialog: tuple[str, int | None] | None = None,
-                  inspect_item: tuple[int, int, int, int, str] | None = None) -> Command | None:
+                  early_dialog: tuple[str, int | None] | None = None) -> Command | None:
             token = (match_id, round_id, phase, '提交终拍出价' if final_bid else name, *revision)
             if paid and token in self.paid:
                 return None
@@ -671,7 +602,7 @@ class AuctionCycle:
                 if self.attempts >= 3 or now - self.last_send < 1.7:
                     return None
             return Command(name, point, token, spend_once=paid, final_bid=final_bid,
-                           early_request=early_request, early_dialog=early_dialog, inspect_item=inspect_item)
+                           early_request=early_request, early_dialog=early_dialog)
 
         if phase in {'EARLY_TRANSITION', 'EARLY_STAGE', 'FINAL_AUCTION'}:
             self.early_disabled_match = match_id
@@ -699,13 +630,7 @@ class AuctionCycle:
 
         panel = raw.get('panel')
         if panel == 'ITEM_DETAILS':
-            if self.detail_request and not raw.get('item_detail') and seconds >= 7 and now - self.detail_opened_at < 1.5:
-                return None
             return click('关闭藏品详情', DETAIL_CLOSE, panel)
-        if self.detail_request:
-            if now - self.detail_opened_at < 1.5:
-                return None
-            self.detail_request = None
         if panel in {'RECORD','TABLE'}:
             if self.clue_panel_close and self.clue_panel_close[0] == match_id and now - self.clue_panel_close[1] < 2.5:
                 return None
@@ -877,7 +802,7 @@ class AuctionCycle:
             point = raw.get('settlement_next_point')
             if not point or raw.get('settlement_audit_mismatch'):
                 return None
-            cmd = click(SETTLEMENT_ACTIONS[1], tuple(point))
+            cmd = click(SETTLEMENT_NEXT, tuple(point))
             return cmd if cmd is not None and self.settlement_click_point(cmd, raw) is not None else None
         if phase == 'LOOT_SELECTION':
             point = self.loot_button(match_id, raw, now)
@@ -911,25 +836,10 @@ class AuctionCycle:
                 self.pending_early = None
 
         remaining = raw.get('remaining_purchases')
-        if self.inspect_match_id != match_id:
-            self.inspect_match_id = match_id
-            self.inspected_items.clear()
-        stage = (match_id, round_id, phase)
-        if (seconds >= 10 and round_id is not None and stage != self.detail_stage
-                and snap.get('valuation_source') != 'screen' and action == 'CONTINUE'
-                and (phase == 'PUBLIC_CLUE' or phase == 'CLUE_PURCHASE' and remaining == 0)):
-            if item := self.item_to_inspect(snap):
-                key = item_key(item)
-                x1, y1, x2, y2 = bounds(item['row'], item['col'], item['height'], item['width'])
-                self.detail_stage = stage
-                return click('查看藏品详情', ((x1 + x2) // 2, (y1 + y2) // 2), key, inspect_item=key)
-        # 新回合先补读上一轮竞拍到的整类揭示，避免按过期的覆盖范围买卡。
-        review_categories = (phase == 'CLUE_PURCHASE' and round_id is not None and round_id > 1 and remaining != 0
-                             and bool((snap.get('miyabi') or {}).get('categories_missing')))
-        review_key = (match_id, round_id, phase, '购买前读品类' if review_categories else remaining)
-        read_clues = (review_categories or phase == 'PUBLIC_CLUE' or (phase == 'CLUE_PURCHASE' and remaining == 0)
+        review_key = (match_id, round_id, phase, remaining)
+        read_clues = (phase == 'PUBLIC_CLUE' or (phase == 'CLUE_PURCHASE' and remaining == 0)
                       or (phase == 'FINAL_AUCTION' and seconds >= FINAL_CONFIRM_SECONDS + 12 and advice['action'] in {'WAIT', 'BID_FINAL'}
-                          and not snap.get('local_valuation') and not snap.get('hud_final_interval')
+                          and not snap.get('hud_final_value') and not snap.get('hud_final_interval')
                           and not raw.get('final_auction', {}).get('is_leading')))
         if (action != 'EARLY_AUCTION' and raw.get('record_button') and read_clues
                 and seconds >= 7 and review_key not in self.scanned):
@@ -1073,24 +983,10 @@ class AuctionCycle:
                 'spent_before': request.spent, 'spent_after': spent,
                 'source': 'submitted_and_verified_wallet_spend'}
 
-    def item_to_inspect(self, snapshot: dict[str, Any]) -> dict[str, Any] | None:
-        index = price_index()
-        candidates = []
-        for item in (snapshot.get('board') or {}).get('items', []):
-            if (item['kind'] != 'outline' or item['quality'] not in ('S', 'Z')
-                    or item.get('detail_prices') or item_key(item) in self.inspected_items):
-                continue
-            entry = index.get((item['category'], item['quality'], tuple(sorted((item['width'], item['height'])))))
-            if entry is not None and entry[1] > entry[0]:
-                candidates.append((entry[1] - entry[0], item))
-        return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else None
-
     def sent(self, command: Command, now: float) -> None:
         if command.name == '关闭已有线索':
             self.clue_panel_close = (command.token[0], now)
-        if command.name == SETTLEMENT_ACTIONS[0]:
-            self.skipped_reveals.add(command.token[0])
-        elif command.name == SETTLEMENT_ACTIONS[1]:
+        if command.name == SETTLEMENT_NEXT:
             self.exited_settlements.add(command.token[0])
         elif command.name == LOOT_ACTIONS[0]:
             self.loot_next_sent = command.token[0], now
@@ -1110,11 +1006,6 @@ class AuctionCycle:
             else:
                 self.queue_seen = True
                 self.ready_sent = True
-        if command.inspect_item is not None:
-            self.detail_request = command
-            self.detail_opened_at = now
-            self.detail_seen = False
-            self.inspected_items.add(command.inspect_item)
         if command.spend_once:
             self.paid.add(command.token)
         if command.name == '购买线索':

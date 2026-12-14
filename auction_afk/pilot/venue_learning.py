@@ -1,15 +1,16 @@
-"""Apply the model for the confirmed match and update it from a verified settlement."""
-from __future__ import annotations
-
+"""只转交本局已核对的收支，分场拟合与逐件识别由预测器负责。"""
+import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
-from typing import Callable
+from uuid import uuid4
 
-from .advice import public_hud_final, usable_cap
 from .bridge import PilotBridge, compatible, local_windows_session
-from .venue_model import VENUES, predict_venue, train_venue
-from .venue_samples import extract_match, import_match, read_item_samples, read_samples
+from .settings import ENTRY_FEES
+from .venue_model import VENUES
+from .venue_samples import _key, match_key, settlement_ledger
+
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='auction-receipt')
 
 
 def evidence_key(snapshot: dict) -> tuple | None:
@@ -25,52 +26,6 @@ def evidence_key(snapshot: dict) -> tuple | None:
         if type(low) is int and type(high) is int and 0 < low <= high:
             return snapshot['match_id'], phase, low, high
     return None
-
-
-def current_prediction(root: Path, snapshot: dict) -> dict | None:
-    if (snapshot.get('phase') != 'FINAL_AUCTION' or snapshot.get('panel')
-            or snapshot.get('venue_confirmed') is not True or snapshot.get('venue_conflict')):
-        return None
-    reference = snapshot.get('ui_reference') or {}
-    low, high = reference.get('low'), reference.get('high')
-    if type(low) is not int or type(high) is not int or not 0 < low <= high:
-        return None
-    return predict_venue(root, snapshot['venue'], low, high)
-
-
-def prediction_cap(snapshot: dict, prediction: dict | None) -> int | None:
-    if (public_hud_final(snapshot) or not prediction or prediction.get('status') != 'active'
-            or prediction.get('venue') != snapshot.get('venue') or not snapshot.get('venue_confirmed')
-            or snapshot.get('venue_conflict')):
-        return None
-    estimate = prediction.get('conservative_value')
-    if (type(estimate) is not int or estimate <= 0
-            or type(snapshot.get('spent_this_match')) is not int or type(snapshot.get('balance')) is not int):
-        return None
-    return max(0, usable_cap(snapshot, estimate))
-
-
-def review_prediction(snapshot: dict, advice: dict, prediction: dict | None) -> dict:
-    model_cap = prediction_cap(snapshot, prediction)
-    if advice.get('action') != 'BID_FINAL' or (prediction or {}).get('status') != 'active' or public_hud_final(snapshot):
-        return advice
-    if model_cap is None or type(advice.get('max_amount')) is not int:
-        return advice | {'action': 'WAIT', 'amount': None, 'max_amount': None, 'reason': '本局分场模型或报价上限未确认。'}
-    cap = min(advice['max_amount'], model_cap)
-    reason = f"{prediction['venue']}模型保守估值 {prediction['conservative_value']:,}，扣除已付费用与预留后，本次上限 {cap:,}。"
-    if type(advice.get('amount')) is not int or advice['amount'] > cap:
-        return dict(advice, action='WAIT', amount=None, max_amount=cap, reason=reason)
-    return dict(advice, max_amount=cap, reason=f"{advice['reason']}　{reason}")
-
-
-# Consecutive settlements from all instances are rare. A single worker preserves
-# their order and keeps fitting off the time-limited screenshot/input loop.
-_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='auction-training')
-_guard = Lock()
-_pending: set[tuple[Path, Path]] = set()
-_refresh: set[tuple[Path, Path]] = set()
-_receipt = 'venue-training.pending'
-_predictor_receipt = 'predictor-training.pending'
 
 
 def send_training_receipt(row: dict, *, client: PilotBridge | None = None) -> bool:
@@ -103,73 +58,53 @@ def send_training_receipt(row: dict, *, client: PilotBridge | None = None) -> bo
     return result.get('match_id') == row['match_id'] and result.get('link_status') == 'linked'
 
 
-def resume_training(root: Path, matches: Path, settings: dict, report: Callable[[str], None]) -> None:
-    pending = {receipt.parent for receipt in matches.glob(f'*/{_receipt}')}
-    if settings.get('independent_hud'):
-        pending.update(receipt.parent for receipt in matches.glob(f'*/{_predictor_receipt}'))
-    for match_dir in sorted(pending):
-        update_after_match(root, match_dir, settings, report)
+
+def profile_id(directory: Path) -> str:
+    path = directory / 'pilot-profile'
+    if not path.is_file():
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(uuid4().hex, encoding='ascii')
+    return path.read_text(encoding='ascii').strip()
 
 
-def update_after_match(root: Path, match_dir: Path, settings: dict, report: Callable[[str], None],
-                       *, refresh_receipt=False) -> None:
-    key = root, match_dir
-    receipt = match_dir / _receipt
-    with _guard:
-        if key in _pending:
-            if refresh_receipt:
-                _refresh.add(key)
-            return
+def retry(directory: Path) -> None:
+    for target in directory.glob('*/pilot-receipt.pending'):
         try:
-            receipt.touch()
-        except OSError as exc:
-            report(f'无法保存待训练标记（{exc}）。')
-            return
-        _pending.add(key)
+            if send_training_receipt(json.loads(target.read_bytes())):
+                target.unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
 
-    def update():
-        try:
-            venue, status = import_match(root, match_dir)
-            if status == 'unreadable_match':
-                report('暂时无法读取本局训练数据，下次启动时重试。')
-                return
-            if not venue or status not in ('inserted', 'duplicate', 'enriched', 'quarantined', 'accounting_only'):
-                report(f'结算未纳入分场训练（{status}）。')
-                receipt.unlink(missing_ok=True)
-                return
-            if status != 'quarantined' and settings.get('independent_hud'):
-                external = match_dir / _predictor_receipt
-                try:
-                    row = extract_match(match_dir, include_accounting_only=True)
-                    external.touch()
-                    if send_training_receipt(row):
-                        external.unlink(missing_ok=True)
-                        report(f'{venue}结算样本已同步独立预测器。' if row.get('ref_at')
-                               else f'{venue}结算已同步到独立预测器账本。')
-                    else:
-                        report('独立预测器未确认结算，下次启动重试。')
-                except (OSError, ValueError) as exc:
-                    report(f'独立预测器样本暂未同步（{type(exc).__name__}），本地分场统计继续。')
-            if status == 'accounting_only':
-                receipt.unlink(missing_ok=True)
-                return
-            targets = VENUES if status == 'quarantined' else (venue,)
-            for target in targets:
-                samples = read_samples(root, target)
-                items = read_item_samples(root, target)
-                if not samples and not items and not (root / VENUES[target][0] / 'model.json').is_file():
-                    continue
-                model = train_venue(root, target, samples, items, upstream_root=settings.get('predictor_source') or None,
-                                    upstream_python=settings.get('predictor_python') or None)
-                report(f"{target}模型已核对，箱值样本 {model['sample_count']} 局。")
-            receipt.unlink(missing_ok=True)
-        except Exception as exc:
-            report(f'分场训练未完成（{type(exc).__name__}：{exc}）。')
-        finally:
-            with _guard:
-                _pending.discard(key)
-                retry = key in _refresh
-                _refresh.discard(key)
-            if retry:
-                update_after_match(root, match_dir, settings, report)
-    _worker.submit(update)
+
+def queue_receipt(directory: Path, snapshot: dict, audit: dict, native: str, profile: str) -> None:
+    settled = snapshot.get('settlement') or {}
+    key = match_key(snapshot['match_id'])
+    venue = snapshot.get('venue')
+    fee = (audit.get('personal_fees') or {}).get('entry_fee')
+    if (not profile or not snapshot.get('venue_confirmed') or snapshot.get('venue_conflict')
+            or venue not in VENUES or type(fee) is not int or fee != ENTRY_FEES[venue]
+            or native != 'rec_od_' + key or audit.get('match_id') != snapshot['match_id']
+            or audit.get('status') != 'verified' or audit.get('conflicts')
+            or settled.get('sold') is False or type(settled.get('won')) is not bool
+            or audit.get('won') is not settled['won']
+            or any(type(settled.get(k)) is not int or settled[k] != audit.get(field) for k, field in (
+                ('box_value', 'box_value'), ('winner_total_cost', 'winner_total_cost_reported'),
+                ('winner_net', 'winner_net_reported'), ('personal_net', 'personal_reported_net')))):
+        return
+    ledger = settlement_ledger(settled)
+    if 'seat_net' not in ledger or settled['box_value'] != ledger['winner_cost'] + ledger['winner_net']:
+        return
+    ledger['profile'] = profile
+    if audit.get('hammer_price_source') in {'settlement', 'transaction_banner', 'exhausted_own_bid_and_settlement_win', 'confirmed_own_bid_and_cost'}:
+        if audit['hammer_price_source'] == 'confirmed_own_bid_and_cost':
+            ledger['highest_seen'] = audit.get('last_seen_highest_bid_reference_only')
+        ledger.update(paid=audit['hammer_price'], paid_source=audit['hammer_price_source'],
+                      personal_fees=audit['personal_fees']['total'])
+    row = dict(match_id=key, native_match_id=native, venue=venue, verified_entry_fee=fee,
+               box_value=settled['box_value'], ledger=ledger, observed_at=datetime.now(timezone.utc).isoformat(),
+               label_fingerprint=_key([settled['box_value'], ledger['winner_cost'], ledger['winner_net'], ledger['profit']]))
+    target = directory / 'pilot-receipt.pending'
+    tmp = target.with_suffix('.tmp')
+    tmp.write_text(json.dumps(row), encoding='utf8')
+    tmp.replace(target)
+    _worker.submit(retry, directory.parent)

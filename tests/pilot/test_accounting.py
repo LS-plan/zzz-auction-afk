@@ -2,7 +2,6 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import numpy as np
 
@@ -139,10 +138,7 @@ class AuditTest(unittest.TestCase):
 
     def test_report_written_independently_of_board_score_and_match_reset(self):
         frame = np.zeros((48, 64, 3), dtype=np.uint8)
-        board = {'items': [], 'occupied_cells': 0, 'uncertain_cells': [], 'item_count_by_quality': {}}
-        with TemporaryDirectory() as directory, patch('auction_afk.pilot.journal.normalized_frame', return_value=frame), \
-                patch('auction_afk.pilot.journal.crop_box', return_value=frame), \
-                patch('auction_afk.pilot.journal.read_settlement_board', return_value=board):
+        with TemporaryDirectory() as directory:
             journal = MatchJournal(Path(directory))
             snapshot = {'match_id': 'one', 'phase': 'SETTLEMENT', 'settlement': {
                 'won': False, 'box_value': 80_000, 'hammer_price': 100_000, 'personal_fees': 1_000,

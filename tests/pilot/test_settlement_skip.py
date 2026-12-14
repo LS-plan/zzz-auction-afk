@@ -1,6 +1,6 @@
 import unittest
 
-from auction_afk.pilot.automation import AuctionCycle, LOOT_ACTIONS, SETTLEMENT_ACTIONS
+from auction_afk.pilot.automation import AuctionCycle, LOOT_ACTIONS, SETTLEMENT_NEXT
 from auction_afk.pilot.settings import DEFAULTS
 
 
@@ -16,44 +16,31 @@ class SettlementControlTests(unittest.TestCase):
                                     'settlement':dict(box_value=232_450,winner_total_cost=273_000,winner_net=-40_550,
                                                       personal_net=8_137,won=False,other_net_by_seat={'1P':8137,'3P':8137,'4P':10137})}
 
-    def feed_board_and_rollup(self):
-        cells=[(r,c) for r in range(1,5) for c in range(1,9)]
-        final=dict(phase='FINAL_AUCTION',board={'visible_cells':cells})
-        for time in (0.0,1.0):
-            self.cycle.command(final,self.snap | final,{},time)
-        first=self.rolling | {'settlement':self.partial | {'box_value':1300}}
-        self.assertIsNone(self.cycle.command(first,self.snap,{},2.0))
-        return self.cycle.command(self.rolling,self.snap,{},3.0)
-
-    def test_skip_once_then_verify_and_exit_once(self):
-        skip=self.feed_board_and_rollup()
-        self.assertEqual(skip.name, SETTLEMENT_ACTIONS[0])
+    def test_wait_for_reveal_then_verify_and_exit_once(self):
+        self.assertIsNone(self.cycle.command(self.rolling,self.snap,{},3.0))
         self.assertEqual(self.cycle.count, 0)
-        self.assertEqual(self.cycle.settlement_click_point(skip,self.rolling),(963,915))
-        self.cycle.sent(skip,3.0)
-        self.assertIsNone(self.cycle.settlement_click_point(skip,self.rolling))
         self.assertIsNone(self.cycle.command(self.rolling | {'settlement':self.partial | {'box_value':5000}}, self.snap,{},4))
         self.assertIsNone(self.cycle.command(self.full,self.snap,{},5))
         leave=self.cycle.command(self.full,self.snap,{},6)
-        self.assertEqual((leave.name,self.cycle.total_net),(SETTLEMENT_ACTIONS[1],8137))
+        self.assertEqual((leave.name,self.cycle.total_net),(SETTLEMENT_NEXT,8137))
         self.cycle.sent(leave,6.0)
         self.assertIsNone(self.cycle.command(self.full,self.snap,{},8))
         self.assertIsNone(self.cycle.settlement_click_point(leave,self.full))
 
-    def test_screen_changed_or_already_revealed_never_sends_stale_skip(self):
-        skip=self.feed_board_and_rollup()
-        for changed in (self.full,self.rolling | {'phase':'LOOT_SELECTION'},
-                        self.rolling | {'panel':'TABLE'},self.rolling | {'next':False},
-                        self.rolling | {'settlement_next_point':(1120,865)},
-                        self.rolling | {'revealed_cells_while_animating':30},
-                        self.rolling | {'settlement_audit_mismatch':True}):
+    def test_screen_change_cancels_verified_exit(self):
+        self.cycle.command(self.full,self.snap,{},1)
+        leave=self.cycle.command(self.full,self.snap,{},2)
+        for changed in (self.rolling,self.full | {'phase':'LOOT_SELECTION'},
+                        self.full | {'panel':'TABLE'},self.full | {'next':False},
+                        self.full | {'settlement_next_point':(1120,865)},
+                        self.full | {'settlement_audit_mismatch':True}):
             with self.subTest(changed=changed):
-                self.assertIsNone(self.cycle.settlement_click_point(skip,changed))
+                self.assertIsNone(self.cycle.settlement_click_point(leave,changed))
 
     def test_start_on_an_already_revealed_screen_waits_for_ledger(self):
         self.assertIsNone(self.cycle.command(self.full,self.snap,{},1))
         leave=self.cycle.command(self.full,self.snap,{},2)
-        self.assertEqual(leave.name, SETTLEMENT_ACTIONS[1])
+        self.assertEqual(leave.name, SETTLEMENT_NEXT)
         changed=self.full | {'settlement':self.full['settlement'] | {'personal_net':None}}
         self.assertIsNone(self.cycle.settlement_click_point(leave,changed))
         self.assertIsNone(self.cycle.settlement_click_point(leave,self.full | {'phase':'LOOT_CONFIRM'}))
@@ -73,7 +60,7 @@ class SettlementControlTests(unittest.TestCase):
                 full = self.full | {'settlement': result}
                 cycle.command(full, self.snap, {}, 1)
                 settle = cycle.command(full, self.snap, {}, 2)
-                self.assertEqual(settle.name, SETTLEMENT_ACTIONS[1])
+                self.assertEqual(settle.name, SETTLEMENT_NEXT)
                 self.assertIsNone(cycle.loot_button('paid', loot, 3))
                 cycle.sent(settle, 3)
                 self.assertIsNone(cycle.loot_button('paid', prompt, 4))
@@ -101,14 +88,6 @@ class SettlementControlTests(unittest.TestCase):
                           'reward_amount': 200_000, 'confirm': (960, 750)}
                 self.assertEqual(cycle.command(reward, self.snap, {}, 10).name, '确认获得')
 
-    def test_unknown_or_unmatched_board_does_not_use_skip_as_exit(self):
-        self.cycle.command(self.rolling,self.snap,{},1)
-        updated=self.rolling | {'settlement':self.partial | {'box_value':5000}}
-        self.assertIsNone(self.cycle.command(updated,self.snap,{},2))
-        self.cycle.final_board_id='previous'
-        self.cycle.min_known_cells=100
-        self.assertIsNone(self.cycle.command(updated | {'settlement':self.partial | {'box_value':5500}},self.snap,{},3))
-
     def test_unsold_four_seats_count_once_without_a_winning_price(self):
         from auction_afk.pilot.automation import settlement_revealed
         row = dict(sold=False,won=False,box_value=386850,personal_net=0,winner_total_cost=None,winner_net=None,
@@ -120,7 +99,7 @@ class SettlementControlTests(unittest.TestCase):
             self.assertFalse(settlement_revealed(row|change))
         self.assertIsNone(self.cycle.command(raw,self.snap,{},5))
         cmd=self.cycle.command(raw,self.snap,{},6)
-        self.assertEqual((cmd.name,self.cycle.total_net,self.cycle.count),(SETTLEMENT_ACTIONS[1],0,1))
+        self.assertEqual((cmd.name,self.cycle.total_net,self.cycle.count),(SETTLEMENT_NEXT,0,1))
         self.cycle.sent(cmd,6)
         self.assertIsNone(self.cycle.command(raw,self.snap,{},8))
         self.assertFalse(self.cycle.stop_reason)
