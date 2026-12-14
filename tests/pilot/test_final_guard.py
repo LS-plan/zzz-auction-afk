@@ -20,7 +20,8 @@ class SubmissionGuardTests(unittest.TestCase):
         self.raw = dict(phase='FINAL_AUCTION', round=4, seconds_left=9, balance=300_000,
                         final_auction=self.quote, ui_spent=5_000)
         self.reference = dict(low=160_000, high=160_000)
-        self.snapshot = self.raw | dict(match_id='match', venue='大众场', venue_confirmed=True, valuation_source='screen',
+        self.snapshot = self.raw | dict(match_id='match', venue='大众场', venue_confirmed=True, hud_final_value=160_000,
+                                        decision=dict(final_bid=dict(action='bid', walk_away_bid=100_000_000)),
                                         spent_this_match=55_000, ui_reference=self.reference,
                                         final_auction=dict(legal_bids=[60_000, 80_000, 100_000]),
                                         limits=dict(max_final_bid=100_000, min_profit=10_000, risk_reserve=10_000))
@@ -37,6 +38,9 @@ class SubmissionGuardTests(unittest.TestCase):
             settings={'automatic': True}, game_is_foreground=lambda: True, cycle=self.cycle,
             reader=self.reader, journal=Mock(), ctx=SimpleNamespace(
                 controller=self.controller, run_context=SimpleNamespace(is_context_running=True)))
+        self.host.sidecar_startup = Mock()
+        self.host.sidecar_startup.decision.side_effect = lambda snap: snap.get('decision')
+        self.host.sidecar_startup.final_estimate.side_effect = lambda snap: snap.get('hud_final_value')
         self.host.send_command = lambda command, snapshot, **options: AuctionAdvisorApp.send_command(
             self.host, command, snapshot, **options)
 
@@ -97,10 +101,11 @@ class SubmissionGuardTests(unittest.TestCase):
                              hud_final_value=135_000)
         self.quote['own_bid'] = self.live['own_bid'] = 0
         command = self.proposed()
-        self.host.sidecar_startup = Mock()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = 125_000
         self.dispatch(command)
         self.controller.click.assert_not_called()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = 135_000
         self.dispatch(command)
         self.controller.click.assert_called_once()
@@ -114,11 +119,13 @@ class SubmissionGuardTests(unittest.TestCase):
         self.quote.update(own_bid=20_000, remaining_bids=4)
         self.live.update(self.quote)
         command = self.proposed()
-        self.host.sidecar_startup = Mock()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = None
         self.dispatch(command)
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = (80_000, 95_000, 110_000)
         self.dispatch(command)
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = (125_000, 135_000, 140_000)
         self.live['balance'] = 59_999
         self.dispatch(command)
@@ -138,7 +145,7 @@ class SubmissionGuardTests(unittest.TestCase):
         self.snapshot['final_auction'] = self.quote | {'legal_bids':[240_000]}
         self.live.update(self.quote, seconds_left=5, ui_spent=0)
         self.snapshot['ui_spent'] = 0
-        self.host.sidecar_startup = Mock()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = self.snapshot['hud_final_interval']
         self.reader.read_final_submission.side_effect = [self.live,
             self.live | {'pending_bid': 220_000, 'seconds_left': 4},
@@ -162,10 +169,11 @@ class SubmissionGuardTests(unittest.TestCase):
         self.snapshot['limits']['max_final_bid'] = None
         command = self.proposed()
         self.assertEqual(command.name, '确认出价')
-        self.host.sidecar_startup = Mock()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = (80_000, 90_000, 95_000)
         self.dispatch(command)
         self.controller.click.assert_not_called()
+        self.host.sidecar_startup.final_estimate.side_effect = None
         self.host.sidecar_startup.final_estimate.return_value = self.snapshot['hud_final_interval']
         self.dispatch(command)
         self.controller.click.assert_called_once()
@@ -174,7 +182,7 @@ class SubmissionGuardTests(unittest.TestCase):
         highest = 4 * step
         self.cycle.venue = venue
         self.host.memory = SimpleNamespace(match_id='match', confirmed_venue=venue, venue_conflict=False)
-        self.snapshot.update(decision_mode='local', final_bid_strategy='gradual', venue=venue, venue_confirmed=True,
+        self.snapshot.update(decision_mode='local', final_bid_strategy='gradual', venue=venue, venue_confirmed=True, hud_final_value=100 * step,
                              venue_conflict=False, limits=dict(max_final_bid=highest + 2 * step, min_profit=0, risk_reserve=0),
                              ui_reference=dict(low=100 * step, high=100 * step), spent_this_match=0, ui_spent=0,
                              balance=100 * step, seconds_left=28)
@@ -296,14 +304,12 @@ class SubmissionGuardTests(unittest.TestCase):
 
     def test_leading_rechecks_active_venue_model_cap_on_both_observations(self):
         self.enable_leading()
-        self.host.settings['venue_predictor'] = True
-        self.host.training_root = 'models'
-        model = dict(venue='大众场', status='active', conservative_value=110_000, model_id='public-model')
-        self.snapshot['venue_prediction'] = model
+        model = self.snapshot['decision'] | dict(venue_cap=110_000)
+        self.snapshot['decision'] = model
         cmd = self.prepare()
         self.assertEqual(cmd.leading_draft.target, 100_000)
-        with patch('auction_afk.pilot.app.current_prediction') as read:
-            for new in (None, model | {'model_id':'new'}, model | {'venue':'富豪场'}, model | {'conservative_value':99_999}):
+        with patch.object(self.host.sidecar_startup, 'decision') as read:
+            for new in (None, model | {'venue_cap':99_999}, model | {'arena':'tycoon'}):
                 read.return_value = new
                 self.dispatch(cmd)
                 self.controller.click.assert_not_called()
@@ -326,7 +332,7 @@ class SubmissionGuardTests(unittest.TestCase):
 
     def dispatch_opening_for_rejection(self, success=True):
         self.snapshot.update(round=2, venue='大众场', venue_confirmed=True, venue_conflict=False,
-                             valuation_source='screen', valuation_ratio=50, decision_mode='local',
+                             hud_final_value=500_000, decision_mode='local',
                              ui_reference={'low':500_000,'high':500_000}, spent_this_match=1000, ui_spent=1000,
                              limits={'max_final_bid':200_000,'min_profit':5000,'risk_reserve':35000})
         self.raw.update(round=2, ui_spent=1000)
@@ -408,12 +414,10 @@ class SubmissionGuardTests(unittest.TestCase):
         self.controller.click.assert_called_once()
 
     def test_final_button_rechecks_current_model_and_latest_costs(self):
-        self.host.settings['venue_predictor'] = True
-        self.host.training_root = 'models'
-        prediction = dict(venue='大众场', status='active', conservative_value=140_000, model_id='current')
-        self.snapshot.update(venue_prediction=prediction)
+        prediction = self.snapshot['decision'] | dict(venue_cap=140_000)
+        self.snapshot['decision'] = prediction
         command = self.proposed()
-        with patch('auction_afk.pilot.app.current_prediction', return_value=None) as read:
+        with patch.object(self.host.sidecar_startup, 'decision', return_value=None) as read:
             self.dispatch(command)
             self.controller.click.assert_not_called()
             read.return_value = prediction
@@ -450,7 +454,7 @@ class SubmissionGuardTests(unittest.TestCase):
             self.controller.click.assert_not_called()
 
     def test_opponent_raising_at_hard_cap_cannot_trigger_dynamic_bid(self):
-        self.snapshot.update(ui_reference=dict(low=500_000, high=500_000), spent_this_match=0,
+        self.snapshot.update(hud_final_value=500_000, ui_reference=dict(low=500_000, high=500_000), spent_this_match=0,
                              ui_spent=0, limits=dict(max_final_bid=200_000, min_profit=0, risk_reserve=0))
         self.raw['ui_spent'] = 0
         self.quote.update(highest_bid=180_000, minimum_bid=200_000, pending_bid=140_000,

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from auction_afk.pilot.advice import MatchMemory, early_fee_ceiling, local_advice, prepare_policy
+from auction_afk.pilot.advice import early_fee_ceiling, local_advice
 from auction_afk.pilot.app import AuctionAdvisorApp
 from auction_afk.pilot.automation import AuctionCycle
 from auction_afk.pilot.reader import parse_stat
@@ -20,10 +20,10 @@ class PaidPolicyTests(unittest.TestCase):
                      'ui_reference': {'low': 200_000, 'high': 9_000_000}, 'local_valuation': None,
                      'confirmed_clues': [parse_stat('所有藏品的总价值为400,000。', 'personal')],
                      'early_auction': self.early, 'limits': dict(LIMITS), 'remaining_purchases': 0,
-                     'allowed_actions': ['WAIT'], 'seconds_left': 20, 'valuation_source': 'screen', 'valuation_ratio': 8}
+                     'allowed_actions': ['WAIT'], 'seconds_left': 20, 'venue': '大众场', 'venue_confirmed': True,
+                     'decision': dict(early_auction=dict(action='rush', rush_cost=30_000), prediction=dict(p10=400_000))}
 
     def test_early_bid_respects_balance_fee_and_round(self):
-        MatchMemory._allow(self.snap)
         action = local_advice(self.snap)
         self.assertEqual((action['action'], action['amount']), ('EARLY_AUCTION', 30_000))
         for change in ({'round': 1}, {'early_final': True}, {'leading_clue': 2}, {'balance': 100_000},
@@ -33,7 +33,6 @@ class PaidPolicyTests(unittest.TestCase):
     def test_early_payment_waits_through_stage_close_and_verifies_exact_debit_once(self):
         snap = self.snap | dict(phase='CLUE_PURCHASE', round=2, balance=4_560_394,
                                 ui_spent=2_000, spent_this_match=2_000)
-        MatchMemory._allow(snap)
         request = self.cycle.command(snap, snap, local_advice(snap), now=1)
         self.cycle.sent(request, 1)
         dialog = {'phase':'EARLY_CONFIRM', 'payment':30_000, 'confirm':(1130,686), 'cancel':(820,686)}
@@ -54,7 +53,6 @@ class PaidPolicyTests(unittest.TestCase):
         self.assertIsNone(self.cycle.recovery_note)
 
     def test_submitted_early_dialog_returning_to_normal_play_is_not_a_failure(self):
-        MatchMemory._allow(self.snap)
         opening = self.cycle.command(self.snap, self.snap, local_advice(self.snap), now=1)
         self.cycle.sent(opening, 1)
         waiting = {'action':'WAIT', 'amount':None}
@@ -69,7 +67,6 @@ class PaidPolicyTests(unittest.TestCase):
     def test_next_paid_clue_leaves_one_frame_for_pending_early_debit(self):
         start = dict(self.snap, phase='CLUE_PURCHASE', balance=4_527_794, ui_spent=2_600,
                      spent_this_match=2_600)
-        MatchMemory._allow(start)
         self.cycle.sent(self.cycle.command(start, start, local_advice(start), now=1), 1)
         dialog = {'phase':'EARLY_CONFIRM', 'payment':30_000, 'confirm':(1130,686)}
         waiting = {'action':'WAIT', 'amount':None}
@@ -100,13 +97,11 @@ class PaidPolicyTests(unittest.TestCase):
             with self.subTest(phase=phase):
                 snap = dict(self.snap, phase=phase, remaining_purchases=0, record_button=True,
                             allowed_actions=['WAIT'])
-                MatchMemory._allow(snap)
                 command = self.cycle.command(snap, snap, local_advice(snap), now=1)
                 self.assertEqual(command.name, '发起提前竞拍')
                 self.assertEqual(command.early_request.fee, 30_000)
 
     def test_early_payment_does_not_repeat_after_uncertain_os_result(self):
-        MatchMemory._allow(self.snap)
         proposal = self.cycle.command(self.snap, self.snap, local_advice(self.snap), now=1)
         self.assertEqual(proposal.name, '发起提前竞拍')
         self.cycle.sent(proposal, now=1)
@@ -118,7 +113,7 @@ class PaidPolicyTests(unittest.TestCase):
         reader = Mock()
         reader.read_early_confirm.return_value = dialog
         with TemporaryDirectory() as d, patch('auction_afk.pilot.app.auction_log'):
-            host = SimpleNamespace(settings={'automatic': True}, reader=reader,
+            host = SimpleNamespace(settings={'automatic': True}, reader=reader, sidecar_startup=Mock(),
                         cycle=self.cycle, data_dir=Path(d), journal=Mock(), game_is_foreground=lambda: True,
                         ctx=SimpleNamespace(controller=controller, run_context=SimpleNamespace(is_context_running=True)))
             AuctionAdvisorApp.send_command(host, confirm, self.snap)
@@ -179,19 +174,25 @@ class PaidPolicyTests(unittest.TestCase):
             save_setting(path/'settings.yml','public_opening_reserve',0)
             self.assertEqual(config_for(path)['opening_bids'], {})
 
-    def test_purchase_price_limited_by_uncertainty_even_with_high_wallet(self):
+    def test_purchase_requires_exact_slot_price_and_local_limit(self):
         s = self.snap | dict(phase='CLUE_PURCHASE', round=1, limits=dict(LIMITS, max_clue_bid=10000),
                     character={}, venue='大众场',ui_reference={'low':200000, 'high':200500},
                     clue_candidates=[dict(slot=1, description='所有藏品的总价值为？',price=1000,available=True)])
-        prepare_policy(s)
-        self.assertLess(s['clue_candidates'][0]['clue_cap'],1000)
+        pick = dict(action='buy_slot', slot=1, cost=1000, text='所有藏品的总价值为？')
+        s.update(remaining_purchases=1, decision=dict(clue_buy=pick))
+        self.assertEqual(local_advice(s)['action'], 'BUY_CLUE')
+        for change in [dict(slot=2), dict(text='另一张'), dict(cost=900)]:
+            self.assertEqual(local_advice(s | dict(decision=dict(clue_buy=pick | change)))['action'], 'WAIT')
+        s['limits']['max_clue_bid'] = 0
+        self.assertEqual(local_advice(s)['action'], 'WAIT')
 
     def test_first_quote_stays_as_draft_until_final_window(self):
         s = self.snap | dict(phase='FINAL_AUCTION', venue='大众场', venue_confirmed=True, round=4, final_bid_strategy='gradual',
             final_auction=dict(highest_bid=0,minimum_bid=80000,step=20000,pending_bid=80000,
                                remaining_bids=5,is_leading=False,confirm_button=True,minimum_button=True,
                                submit_label='确认出价'))
-        MatchMemory._allow(s)
+        s.update(hud_final_value=400_000, decision=dict(final_bid=dict(action='bid', walk_away_bid=300_000, remaining_bid_slots=5)))
+        local_advice(s)
         self.assertEqual(s['final_auction']['legal_bids'][0],80000)
         s['seconds_left'] = 25
         self.assertIsNone(self.cycle.command(s,s,local_advice(s),1))

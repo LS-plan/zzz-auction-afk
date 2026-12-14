@@ -18,9 +18,9 @@ from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 
 from .. import const
-from .advice import (CATALOG_BID_BASIS, CLUE_FLOOR_BASIS, FINAL_CONFIRM_SECONDS, LIVE_PHASES, MatchMemory,
+from .advice import (FINAL_CONFIRM_SECONDS, LIVE_PHASES, MatchMemory,
                      early_confirmation_is_worthwhile, final_bid_cap, local_advice, public_hud_final, valid_venue_quote)
-from .automation import (FINAL_CONFIRM_POINT, FINAL_SMALL_RAISE_POINT, LOOT_ACTIONS, SETTLEMENT_ACTIONS,
+from .automation import (FINAL_CONFIRM_POINT, FINAL_SMALL_RAISE_POINT, LOOT_ACTIONS, SETTLEMENT_NEXT,
                          AuctionCycle, Command, FinalSubmission)
 from .clue_results import EN_TEXT as CLUE_RESULT_EN_TEXT
 from .clue_results import ClueResultTracker
@@ -29,13 +29,11 @@ from .role_clues import reward_from_receipt
 from .release_predictor import start_in_background
 from .entry import EnterAuctionEvent
 from .host_recovery import HostRecovery
-from .item_artwork import ItemArtworkIndex
-from .item_details import resolve_item
 from .journal import MatchJournal
 from .reader import ScreenReader, normalized_frame
 from .settings import ENTRY_FEES, config_for, save_setting
 from .valuation_overlay import OverlayEstimate, ValuationOverlay
-from .venue_learning import current_prediction, evidence_key, prediction_cap, resume_training, review_prediction, update_after_match
+from .venue_learning import _worker, evidence_key, profile_id, queue_receipt, retry
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -43,7 +41,6 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 
-ASSETS = Path(__file__).parent / 'assets'
 ACTION_LABELS = {'BUY_CLUE': '购买线索', 'BID_CLUE': '竞拍线索', 'BID_FINAL': '最终出价',
                  'CONTINUE': '继续', 'EARLY_AUCTION': '提前竞拍', 'WAIT': '等待', 'PASS': '跳过', 'REVIEW': '复盘'}
 
@@ -60,7 +57,7 @@ def format_duration(seconds: float) -> str:
 
 
 def snapshot_signature(snapshot: dict[str, Any]) -> str:
-    relevant = {key: value for key, value in snapshot.items() if key not in ('request_id', 'seconds_left')}
+    relevant = {key: value for key, value in snapshot.items() if key not in ('request_id', 'seconds_left', 'decision', 'hud_final_reading')}
     return json.dumps(relevant, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
@@ -175,12 +172,12 @@ class AuctionAdvisorApp(ZApplication):
         super().__init__(ctx=ctx, app_id=const.APP_ID, op_name=const.APP_NAME)
         self.predictor_dir = predictor_dir
         self.data_dir: Path = data_dir
-        self.training_root = data_dir / 'venue-predictor'
         self.cursor_after_click = None
         self.training_evidence = None
         self.training_repeats = 0
         self.memory: MatchMemory = MatchMemory()
         self.reader: ScreenReader | None = None
+        self.valuation_overlay: ValuationOverlay | None = None
         self.sidecar_startup = None
         self.active_signature: str | None = None
         self.status_text: str = ''
@@ -199,16 +196,6 @@ class AuctionAdvisorApp(ZApplication):
         self.run_started = 0.0
         self.early_notice: tuple[str, str] | None = None
         self.settings_logged_for: str | None = None
-        self.logged_clue_match_id: str | None = None
-        self.logged_clue_ids: set[str] = set()
-        self.last_match_valuation: tuple[str, int] | None = None
-        self.pending_box_value: tuple[str, int, int] | None = None
-        self.logged_valuation_matches: set[str] = set()
-        self.valuation_overlay: ValuationOverlay | None = None
-        self.overlay_match_id: str | None = None
-        self.overlay_estimate: OverlayEstimate | None = None
-        self.overlay_bid_cap: int | None = None
-        self.artwork_index: ItemArtworkIndex | None = None
         self.clue_results = ClueResultTracker()
         self.host_recovery = HostRecovery()
         self.unsettled_return = None
@@ -245,14 +232,6 @@ class AuctionAdvisorApp(ZApplication):
         self.unscoped_reward_saved = False
         self.early_notice = None
         self.settings_logged_for = None
-        self.logged_clue_match_id = None
-        self.logged_clue_ids.clear()
-        self.last_match_valuation = None
-        self.pending_box_value = None
-        self.logged_valuation_matches.clear()
-        self.overlay_match_id = None
-        self.overlay_estimate = None
-        self.overlay_bid_cap = None
         self.journal = MatchJournal(self.data_dir / 'matches')
         self.stage_key = None
         self.bankroll_data_count = None
@@ -265,14 +244,12 @@ class AuctionAdvisorApp(ZApplication):
         if self.sidecar_startup is not None:
             self.sidecar_startup.set()
         self.sidecar_startup = None
-        if self.settings['independent_hud']:
-            self.sidecar_startup = start_in_background(self.predictor_dir, auction_log)
+        self.sidecar_startup = start_in_background(self.predictor_dir, auction_log)
         if self.settings['venue_predictor']:
-            resume_training(self.training_root, self.data_dir / 'matches', self.settings, auction_log)
-        self.reader = ScreenReader(self.ctx.ocr, ASSETS / 'glyphs',
+            self.sidecar_startup.profile = profile_id(self.data_dir)
+            _worker.submit(retry, self.data_dir / 'matches')
+        self.reader = ScreenReader(self.ctx.ocr,
                                    read_bankroll=self.settings['automatic'] and self.settings['venue'] == 'bankroll')
-        self.artwork_index = ItemArtworkIndex(self.data_dir / 'item-artwork')
-        self.journal.artwork = self.artwork_index
         self.cycle = AuctionCycle(self.settings) if self.settings['automatic'] else None
         self.opening_bids = dict(self.settings['opening_bids'])
         self.previous_opening_quote = None
@@ -285,12 +262,14 @@ class AuctionAdvisorApp(ZApplication):
         if self.settings['decision_mode'] == 'lie_flat':
             auction_log('决策模式为躺平，按场次设置匹配，跳过买卡、抢拍及所有出价。')
         else:
-            auction_log('使用本地限价策略。')
+            auction_log('使用配套预测器和本场限价。')
         return self.round_success()
 
     @node_from(from_name='初始化拍卖助手')
     @operation_node(name='进入拍卖活动页面', screenshot_before_round=False)
     def ensure_auction_screen(self) -> OperationRoundResult:
+        if self.cycle is None:
+            return self.round_success('手动观察，不接管游戏操作')
         if not self.game_is_foreground():
             return self.wait_for_game()
         assert self.reader is not None
@@ -399,7 +378,7 @@ class AuctionAdvisorApp(ZApplication):
             return self.round_wait(wait_round_time=0.7)
         if self.cycle:
             if (raw['phase'] in LIVE_PHASES and self.cycle.recent
-                    and self.cycle.recent[3] == SETTLEMENT_ACTIONS[1]
+                    and self.cycle.recent[3] == SETTLEMENT_NEXT
                     and start - self.cycle.last_send < 8):
                 self.hud_action_text = '结算已确认，等待大厅画面'
                 return self.round_wait(wait_round_time=0.4)
@@ -408,10 +387,6 @@ class AuctionAdvisorApp(ZApplication):
                     return self.round_fail(self.cycle.stop_reason)
                 self.status_text = self.hud_action_text = self.cycle.lobby_wait
                 return self.round_wait(wait_round_time=0.4)
-            self.cycle.track_item_details(raw, self.memory.match_id, self.memory.round, start)
-        if self.artwork_index is not None and frame is not None and (board := raw.get('board')):
-            if not raw.get('panel'):
-                self.artwork_index.identify(frame, board)
         venue_fee = ENTRY_FEES.get(self.memory.confirmed_venue)
         if self.memory.venue_conflict or self.memory.entry_fee != venue_fee:
             venue_fee = None
@@ -438,19 +413,18 @@ class AuctionAdvisorApp(ZApplication):
             if self.cycle and self.cycle.early_disabled_match == self.memory.match_id:
                 early['available'] = False
         safe_limits = self.settings['limits']
-        snapshot = self.memory.update(raw, safe_limits, self.settings['valuation_ratio'],
+        snapshot = self.memory.update(raw, safe_limits,
                                       decision_mode=self.settings['decision_mode'],
-                                      valuation_source=self.settings['valuation_source'],
                                       final_bid_strategy=self.settings['final_bid_strategy'])
         if transaction := raw.get('transaction'):
             snapshot['transaction'] = transaction
-        if snapshot['phase'] == 'FINAL_AUCTION' and snapshot['valuation_source'] == 'mixed' and self.settings['independent_hud']:
+        if snapshot['phase'] == 'FINAL_AUCTION':
             snapshot['hud_required'] = True
         if self.sidecar_startup is not None:
             self.sidecar_startup.observe(snapshot, frame, start, raw)
             if snapshot['phase'] == 'FINAL_AUCTION' and (reading := self.sidecar_startup.final_reading(snapshot)):
                 snapshot['hud_final_reading'] = reading
-            if snapshot['valuation_source'] == 'mixed' and snapshot['phase'] == 'FINAL_AUCTION':
+            if snapshot['phase'] == 'FINAL_AUCTION':
                 estimate = self.sidecar_startup.final_estimate(snapshot)
                 if snapshot.get('venue') == '大众场' and self.sidecar_startup.online:
                     snapshot['hud_public_enabled'] = True
@@ -460,22 +434,12 @@ class AuctionAdvisorApp(ZApplication):
         key = evidence_key(snapshot) if self.settings['venue_predictor'] else None
         self.training_repeats = self.training_repeats + 1 if key and key == self.training_evidence else int(bool(key))
         self.training_evidence = key
-        prediction = current_prediction(self.training_root, snapshot) if self.training_repeats >= 2 else None
-        if prediction:
-            snapshot['venue_prediction'] = prediction
-        if snapshot['phase'] == 'FINAL_AUCTION' and (prediction or snapshot.get('hud_required') or snapshot.get('hud_final_value') or public_hud_final(snapshot)):
-            snapshot['allowed_actions'] = ['WAIT']
-            self.memory._allow(snapshot)
+        snapshot['decision'] = self.sidecar_startup.decision(snapshot) if self.sidecar_startup else None
         self.update_valuation_overlay(snapshot)
-        reference = snapshot.get('ui_reference') or {}
-        if (snapshot['phase'] not in {'SETTLEMENT', 'LOOT_SELECTION', 'LOOT_CONFIRM'}
-                and type(reference.get('low')) is int):
-            self.last_match_valuation = (snapshot['match_id'], reference['low'])
-        self.record_valuation_accuracy(snapshot, raw)
         signature = snapshot_signature(snapshot)
         changed = signature != self.active_signature
         self.active_signature = signature
-        choice = review_prediction(snapshot, local_advice(snapshot), prediction)
+        choice = local_advice(snapshot)
         if (choice.get('action') == 'BID_CLUE' and self.cycle
                 and not self.cycle.can_offer_clue(raw, snapshot['match_id'], snapshot['round'])):
             choice = dict(choice, action='WAIT', amount=None, clue_slot=None, max_amount=None,
@@ -483,7 +447,7 @@ class AuctionAdvisorApp(ZApplication):
         if not self.settings['allow_early'] and choice.get('action') == 'EARLY_AUCTION':
             choice = dict(choice, action='WAIT', amount=None, reason='未启用付费抢拍')
         self.hud_action_text = concise_hud_action(snapshot, choice)
-        source = f"{prediction['venue']}模型" if prediction and prediction['status'] == 'active' else '本地'
+        source = '预测器'
         if public_hud_final(snapshot):
             source = '大众场 HUD 动态限价'
         if self.settings['decision_mode'] == 'lie_flat':
@@ -509,27 +473,8 @@ class AuctionAdvisorApp(ZApplication):
                     record_lobby = (self.settings['venue_predictor'] and raw['phase'] == 'LOBBY'
                                     and raw.get('match_point') is not None and raw.get('entry_fee') is not None)
                     self.journal.observe(snapshot, frame, force=record_lobby)
-            answer = self.journal.record_box_answer(snapshot, frame)
-            if answer is not None:
-                actual = answer['settlement']['box_value']
-                value = f'盲盒价值 {actual:,}' if actual is not None else '金额待核对'
-                auction_log(f"已保存盲盒答案｜{value}｜识别到 {answer['board']['item_count']} 件藏品")
-                if (self.settings['venue_predictor'] and answer['settlement_status'] == 'verified'
-                        and self.journal.directory is not None):
-                    # A complete board may follow the first verified monetary receipt.
-                    update_after_match(self.training_root, self.journal.directory, self.settings, auction_log,
-                                       refresh_receipt=True)
-            self.record_new_clue_valuation(snapshot)
+            self.journal.record_box_answer(snapshot, frame)
             self.record_clue_results(snapshot)
-            if detail := snapshot.get('resolved_item_detail'):
-                if self.artwork_index is not None and frame is not None:
-                    item = resolve_item(raw['board'], detail, raw.get('item_detail_target'))
-                    if item is not None:
-                        self.artwork_index.learn(frame, item, detail)
-                prices = detail['prices']
-                value_text = f'{prices[0]:,}' if len(prices) == 1 else f'{prices[0]:,}～{prices[-1]:,}'
-                auction_log(f"藏品详情｜第 {detail['row']} 行第 {detail['col']} 列，{detail['category']}，{value_text}")
-                self.journal.write('item_detail', detail)
             self.record_early_auction(snapshot)
             if not closing and self.publish(choice, source) and self.journal.directory:
                 self.journal.write('decision', {'source': source, 'advice': choice})
@@ -560,59 +505,27 @@ class AuctionAdvisorApp(ZApplication):
         self.journal.write('interrupted_match', {'reason':reason})
         return self.round_fail(reason)
 
-    def update_valuation_overlay(self, snapshot: dict[str, Any]) -> None:
-        phase = snapshot['phase']
-        if (snapshot.get('cell_mean_evidence') or {}).get('status') == 'conflict':
-            self.overlay_estimate = self.overlay_bid_cap = None
-            if self.valuation_overlay is not None:
-                self.valuation_overlay.updated.emit(False, None, None)
-            return
-        if phase not in LIVE_PHASES:
-            if phase in {'UNCERTAIN', 'ROUND_TRANSITION', 'EARLY_TRANSITION', 'EARLY_STAGE', 'FINAL_BID_TOO_LOW'} or self.overlay_match_id is None:
-                return
-            self.overlay_match_id = None
-            self.overlay_estimate = None
-            self.overlay_bid_cap = None
-            if self.valuation_overlay is not None:
-                self.valuation_overlay.updated.emit(False, None, None)
-            return
-
-        if self.overlay_match_id != snapshot['match_id']:
-            self.overlay_match_id = snapshot['match_id']
-            self.overlay_estimate = None
-            self.overlay_bid_cap = None
-        prediction = snapshot.get('venue_prediction')
-        if public_hud_final(snapshot) and (interval := snapshot.get('hud_final_interval')):
-            self.overlay_estimate = OverlayEstimate(*interval, '大众场 HUD · 80% 预测区间')
-        elif prediction:
-            label = '参与限价' if prediction['status'] == 'active' else '观察'
-            self.overlay_estimate = OverlayEstimate(None, prediction['predicted_value'], None,
-                                                   f"{prediction['venue']}预测 · {label}")
-        elif selected := snapshot.get('bid_valuation'):
-            basis = selected['basis']
-            if basis == CATALOG_BID_BASIS:
-                catalog = snapshot['independent_valuation']
-                label = '图鉴估值'
-                self.overlay_estimate = OverlayEstimate(selected['low'], catalog.get('average'),
-                                                        catalog.get('catalog_maximum'), label)
-            else:
-                high = None if basis == CLUE_FLOOR_BASIS else selected['high']
-                self.overlay_estimate = OverlayEstimate(selected['low'], None, high, basis)
-        elif snapshot['decision_mode'] == 'lie_flat' and (reference := snapshot.get('ui_reference')):
-            low, high = reference.get('low'), reference.get('high')
-            if type(low) is int and type(high) is int and 0 <= low <= high:
-                self.overlay_estimate = OverlayEstimate(low, None, high, '界面参考估值')
-        if not snapshot.get('panel'):
-            cap = final_bid_cap(snapshot)
-            model_cap = prediction_cap(snapshot, prediction)
-            if cap is not None and model_cap is not None:
-                cap = min(cap, model_cap)
-            self.overlay_bid_cap = max(cap, 0) if cap is not None else None
-
-        if self.valuation_overlay is None:
+    def update_valuation_overlay(self, snapshot: dict) -> None:
+        """观察模式也展示完整区间。参考价只能展示，不能授权自动出价。"""
+        show = snapshot['phase'] in LIVE_PHASES
+        if show and self.valuation_overlay is None:
             self.valuation_overlay = ValuationOverlay.create()
-        if self.valuation_overlay is not None:
-            self.valuation_overlay.updated.emit(True, self.overlay_estimate, self.overlay_bid_cap)
+        if self.valuation_overlay is None:
+            return
+        estimate, cap = None, None
+        if show:
+            prediction = (snapshot.get('decision') or {}).get('prediction') or {}
+            reading = snapshot.get('hud_final_reading') or prediction
+            low, mid, high = reading.get('p10'), reading.get('median', reading.get('median_total')), reading.get('p90')
+            if (all(type(v) in (int, float) for v in (low, mid, high)) and 1 <= low <= mid <= high <= 1_000_000_000):
+                estimate = OverlayEstimate(int(low), int(mid), int(high), '预测器 · 80% 预测区间')
+            elif reference := snapshot.get('ui_reference'):
+                estimate = OverlayEstimate(reference.get('low'), None, reference.get('high'), '界面参考估值')
+            if snapshot['phase'] == 'FINAL_AUCTION' and not snapshot.get('panel'):
+                budget = final_bid_cap(snapshot)
+                if budget is not None:
+                    cap = max(0, budget)
+        self.valuation_overlay.updated.emit(show, estimate, cap)
 
     def record_clue_results(self, snapshot: dict[str, Any]) -> None:
         def translate(text: str) -> str:
@@ -637,76 +550,6 @@ class AuctionAdvisorApp(ZApplication):
                 )
             auction_log(message)
             self.journal.write('clue_result', event)
-
-    def record_new_clue_valuation(self, snapshot: dict[str, Any]) -> None:
-        match_id = snapshot['match_id']
-        if self.logged_clue_match_id != match_id:
-            self.logged_clue_match_id = match_id
-            self.logged_clue_ids.clear()
-        facts = snapshot.get('confirmed_clues', [])
-        new_facts = [fact for fact in facts if fact.get('id') not in self.logged_clue_ids]
-        self.logged_clue_ids.update(fact['id'] for fact in new_facts if fact.get('id'))
-        if not new_facts:
-            return
-        metric_names = {'total_value': '总价值', 'total_cells': '总占格数', 'avg_per_cell': '格均价',
-                        'count': '总件数', 'avg_per_item': '单件均价', 'highest_quality': '最高品质',
-                        'category_revealed': '整类已揭示'}
-        labels = []
-        for fact in new_facts:
-            scope = fact.get('qualifier') or ('全仓' if fact.get('scope') == 'all' else fact.get('scope', '线索'))
-            metric = metric_names.get(fact.get('metric'), fact.get('metric', '线索'))
-            labels.append(f"{fact.get('source', '线索')}·{scope}{metric}")
-        reference = snapshot.get('ui_reference') or {}
-        if type(reference.get('low')) is int and type(reference.get('high')) is int:
-            estimate_text = f"参考估值 {reference['low']:,}～{reference['high']:,}"
-        else:
-            estimate_text = '左上角参考估值区间暂未识别'
-        if independent := snapshot.get('independent_valuation'):
-            if average := independent.get('average'):
-                estimate_text += f"｜图鉴估值最低 {independent['low']:,}，去高价均值 {average:,}"
-            else:
-                estimate_text += f"｜独立估值 {independent['low']:,}～{independent['high']:,}"
-            if independent.get('candidate_gaps'):
-                estimate_text += f"（雅的金红候选 {len(independent['candidate_gaps'])} 格）"
-        round_text = f"第 {snapshot['round']} 回合" if snapshot.get('round') is not None else '本局'
-        auction_log(f"{round_text}获得新线索（{'、'.join(labels)}）｜{estimate_text}")
-        self.journal.write('valuation_update', {'round': snapshot.get('round'), 'new_clues': new_facts,
-                                                'ui_reference': reference,
-                                                'independent_valuation': snapshot.get('independent_valuation')})
-
-    def record_valuation_accuracy(self, snapshot: dict[str, Any], raw: dict[str, Any]) -> None:
-        """在结算页比较稳定识别到的真实箱值与当局最后一次预估下限。"""
-        match_id = snapshot['match_id']
-        if snapshot['phase'] != 'SETTLEMENT' or match_id in self.logged_valuation_matches:
-            return
-        settlement = raw.get('settlement') or {}
-        actual = settlement.get('box_value')
-        if type(actual) is not int:
-            self.pending_box_value = None
-            return
-        pending = self.pending_box_value
-        if pending and pending[:2] == (match_id, actual):
-            repeats = pending[2] + 1
-        else:
-            repeats = 1
-        self.pending_box_value = (match_id, actual, repeats)
-        if repeats < 2:
-            return
-
-        estimate_low = (self.last_match_valuation[1]
-                        if self.last_match_valuation and self.last_match_valuation[0] == match_id else None)
-        multiple = actual / estimate_low if estimate_low is not None and estimate_low > 0 else None
-        if multiple is not None:
-            text = f'结算估值复盘｜黑盒实际价值 {actual:,} / 预估下限 {estimate_low:,} = {multiple:.2f} 倍'
-        elif estimate_low == 0:
-            text = f'结算估值复盘｜黑盒实际价值 {actual:,}，预估下限为 0，无法计算比例'
-        else:
-            text = f'结算估值复盘｜黑盒实际价值 {actual:,}，预估下限不可用，比例待核对'
-        auction_log(text)
-        self.journal.write('valuation_accuracy', {'actual_box_value': actual,
-                                                  'valuation_floor': estimate_low, 'multiple': multiple})
-        self.logged_valuation_matches.add(match_id)
-        self.pending_box_value = None
 
     def record_early_auction(self, snapshot: dict[str, Any]) -> None:
         phase = snapshot['phase']
@@ -794,7 +637,7 @@ class AuctionAdvisorApp(ZApplication):
             return self.round_success(cycle.completion_reason or f'已完成 {cycle.count} 局并返回大厅')
         if cycle.stop_reason:
             return self.round_fail(cycle.stop_reason)
-        if (command and command.name == SETTLEMENT_ACTIONS[1] and self.sidecar_startup is not None
+        if (command and command.name == SETTLEMENT_NEXT and self.sidecar_startup is not None
                 and snapshot.get('venue_confirmed') and not snapshot.get('venue_conflict')
                 and cycle.settlement_seen and cycle.settlement_seen[0] == snapshot['match_id']):
             value = (raw.get('settlement') or {}).get('box_value')
@@ -809,15 +652,13 @@ class AuctionAdvisorApp(ZApplication):
                                                              'venue':snapshot['venue'],
                                                              'match_id':snapshot['match_id'], 'native_match_id':native_id})
                 if native_id and self.settings['venue_predictor'] and self.journal.directory is not None:
-                    update_after_match(self.training_root, self.journal.directory, self.settings, auction_log,
-                                       refresh_receipt=True)
+                    queue_receipt(self.journal.directory, snapshot, audit, native_id, self.sidecar_startup.profile)
         if command and self.ctx.run_context.is_context_running:
             if self.journal.match_id != snapshot['match_id'] or self.journal.directory is None:
                 self.journal.observe(snapshot, frame, force=True)
             if self.settings_logged_for != snapshot['match_id']:
                 mode = self.settings['decision_mode']
-                self.journal.write('run_settings', {'valuation_ratio': self.settings['valuation_ratio'], 'limits': self.settings['limits'],
-                                                     'valuation_source': self.settings['valuation_source'],
+                self.journal.write('run_settings', {'limits': self.settings['limits'],
                                                      'final_bid_strategy': self.settings['final_bid_strategy'],
                                                      'decision_mode': mode})
                 self.settings_logged_for = snapshot['match_id']
@@ -910,17 +751,6 @@ class AuctionAdvisorApp(ZApplication):
                 return
             if fresh_seconds is None:
                 return
-        if command.inspect_item is not None:
-            assert self.reader is not None
-            _, frame = controller.screenshot()
-            try:
-                valid = frame is not None and self.reader.can_inspect_item(
-                    frame, command.token[2], command.token[1], command.inspect_item,
-                )
-            except ValueError:
-                valid = False
-            if not valid or not self.game_is_foreground():
-                return
         adjustment = {'调高大档出价': ('large_raise_button', 'large_step'),
                       '调高出价': ('small_raise_button', 'step'), '调低出价': ('lower_button', 'step')}.get(command.name)
         if adjustment:
@@ -975,15 +805,7 @@ class AuctionAdvisorApp(ZApplication):
                 return
             checked = snapshot | {'balance': live['balance'], 'ui_reference': live.get('ui_reference'),
                                   'spent_this_match': snapshot['spent_this_match'] + live['ui_spent'] - snapshot['ui_spent']}
-            if self.settings.get('venue_predictor') or snapshot.get('hud_final_value') or public_hud_final(snapshot):
-                if self.settings.get('venue_predictor') and not public_hud_final(snapshot):
-                    prediction = current_prediction(self.training_root, checked)
-                    prior = snapshot.get('venue_prediction') or {}
-                    if prior.get('status') == 'active' and (not prior.get('model_id')
-                            or (prediction or {}).get('model_id') != prior['model_id']
-                            or (prediction or {}).get('status') != 'active' or prediction_cap(checked, prediction) is None):
-                        return
-                    checked['venue_prediction'] = prediction
+            if snapshot.get('hud_final_value') or public_hud_final(snapshot):
                 if public_hud_final(snapshot):
                     checked['hud_final_interval'] = self.sidecar_startup.final_estimate(checked)
                     if not checked['hud_final_interval']:
@@ -1039,18 +861,6 @@ class AuctionAdvisorApp(ZApplication):
                     field = 'price' if command.name == '购买线索' else 'next_bid'
                     card = next((c for c in fresh.get('clue_candidates', []) if c['slot'] == slot), {})
                     fresh_price = card.get(field)
-                    if field == 'next_bid' and fresh_price != value:
-                        checked_card = next((c for c in snapshot.get('clue_candidates', []) if c['slot'] == slot), {})
-                        cap = checked_card.get('clue_cap')
-                        leader = card.get('leading_bid')
-                        step = checked_card.get('opening_price')
-                        if (type(fresh_price) is not int or type(cap) is not int or not value < fresh_price <= cap
-                                or type(leader) is not int or type(step) is not int or step <= 0
-                                or leader + step != fresh_price
-                                or not description or command.token[:5] + (fresh_price,) + command.token[6:] in self.cycle.paid):
-                            return
-                        value = fresh_price
-                        command = replace(command, token=command.token[:5] + (value,) + command.token[6:])
                     if (not card.get('available') or card.get('description') != description or fresh_price != value
                             or (field == 'price' and value == 0 and card.get('free_claim') is not True)
                             or type(fresh.get('balance')) is not int or value > fresh['balance']
@@ -1075,7 +885,7 @@ class AuctionAdvisorApp(ZApplication):
             point_to_click = (fresh.get('venue_buttons') or {}).get(target)
             if not point_to_click or max(abs(a-b) for a,b in zip(command.point, point_to_click)) > 6:
                 return
-        if command.name in SETTLEMENT_ACTIONS:
+        if command.name == SETTLEMENT_NEXT:
             _, frame = controller.screenshot()
             try:
                 fresh = self.reader.read(frame) if frame is not None else {}
@@ -1162,9 +972,20 @@ class AuctionAdvisorApp(ZApplication):
         if (not self.ctx.run_context.is_context_running or not self.game_is_foreground()
                 or (fresh_seconds is not None and (elapsed >= 4 or elapsed + 0.4 >= fresh_seconds))):
             return
-        # A lost OS receipt must not repeat a payment or turn a reveal skip into an exit.
+        session = getattr(self, 'sidecar_startup', None)
+        if command.name in {'匹配', '准备'}:
+            if not session or not session.connected():
+                self.hud_action_text = '等待配套预测器连接和采集'
+                return
+        elif command.early_dialog and command.early_dialog[0] == 'confirm':
+            if not session or not session.rush_valid(snapshot, command.early_dialog[1]):
+                return
+        elif command.final_bid or draft or adjustment or command.early_request or command.name in {'购买线索', '竞价线索'}:
+            if not session or not snapshot.get('decision') or session.decision(snapshot) != snapshot['decision']:
+                return
+        # 操作系统回执缺失时不能重复付款。
         reserved = bool(command.spend_once or draft or command.early_request or verified_reward
-                        or command.name in (*SETTLEMENT_ACTIONS, *LOOT_ACTIONS)
+                        or command.name in (SETTLEMENT_NEXT, *LOOT_ACTIONS)
                         or command.name in {'匹配', '准备','关闭已有线索'} or command.token[2] in {'INTERRUPT','FINAL_BID_TOO_LOW'})
         # A foreground OneDragon false return precedes dispatch. Background false can
         # also mean that mouse-down was sent before an error, so reserve it conservatively.
@@ -1217,6 +1038,8 @@ class AuctionAdvisorApp(ZApplication):
             event['amount'] = command.early_dialog[1]
         self.journal.write('click', event)
         if success:
+            if command.early_request:
+                session.authorize_rush(snapshot, command.early_request.fee)
             if companion := getattr(self,'sidecar_startup',None):
                 companion.sent(command.token[0], command.name)
             if (command.token[2] == 'INTERRUPT' and command.token[7] == 'room_error'
@@ -1266,6 +1089,8 @@ class AuctionAdvisorApp(ZApplication):
             return False
 
     def wait_for_game(self) -> OperationRoundResult:
+        if self.valuation_overlay is not None:
+            self.valuation_overlay.updated.emit(False, None, None)
         self.cursor_after_click = None
         if not self.waiting_for_game:
             self.waiting_for_game = True
@@ -1289,8 +1114,8 @@ class AuctionAdvisorApp(ZApplication):
         if self.sidecar_startup is not None:
             self.sidecar_startup.set()
             self.sidecar_startup = None
-        if self.valuation_overlay is not None:
-            self.valuation_overlay.updated.emit(False, None, None)
+            if self.valuation_overlay is not None:
+                self.valuation_overlay.updated.emit(False, None, None)
         super().after_operation_done(result)
 
     def handle_resume(self) -> None:

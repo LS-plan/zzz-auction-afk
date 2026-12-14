@@ -16,15 +16,11 @@ from one_dragon.utils.log_utils import log
 EN_TEXT = {
     '当前估值': 'Current valuation',
     '下限': 'Lower bound',
-    '均值': 'Mean',
+    '预测器 · 80% 预测区间': 'Predictor · 80% interval',
     '预测箱值': 'Predicted value',
     '上限': 'Upper bound',
     '出价上限': 'Bid cap',
     '界面参考估值': 'Game reference',
-    '图鉴估值': 'Catalog estimate',
-    '混合模型': 'Hybrid model',
-    '独立估值': 'Independent estimate',
-    '已知线索下界': 'Clue-based lower bound',
 }
 
 

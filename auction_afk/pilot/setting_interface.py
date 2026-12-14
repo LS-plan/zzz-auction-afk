@@ -10,7 +10,7 @@ from one_dragon_qt.widgets.setting_card.switch_setting_card import SwitchSetting
 from one_dragon_qt.widgets.vertical_scroll_interface import VerticalScrollInterface
 
 from .reader import SKILLS, VENUES
-from .settings import DECISION_MODES, DEFAULTS, ENTRY_FEES, FINAL_BID_STRATEGIES, LIMITS, VALUATION_SOURCES, read_settings, save_setting
+from .settings import DECISION_MODES, DEFAULTS, ENTRY_FEES, FINAL_BID_STRATEGIES, LIMITS, read_settings, save_setting
 
 
 SKILL_TEXT = {
@@ -65,7 +65,7 @@ class AuctionSettingInterface(VerticalScrollInterface):
             card.value_changed.connect(partial(self._save, key))
             group.addSettingCard(card)
 
-        toggle(basic, 'automatic', '自动操作', '默认只观察。打开后使用下方策略，重新启动本插件生效。')
+        toggle(basic, 'automatic', '自动操作', '关闭时手动操作并保留完整 HUD。自动操作需要配套预测器，重启插件生效。')
         toggle(basic, 'auto_convert_loot', '自动折算获拍藏品',
                '默认开启。带出栏未选择藏品时，自动折算为竞拍硬币。需要手动带出藏品时请关闭。')
         combo('decision_mode', '操作策略', '分红模式跳过付费线索、抢拍与终拍，不保证获得分红。',
@@ -74,8 +74,6 @@ class AuctionSettingInterface(VerticalScrollInterface):
               [(venue, venue) for venue in VENUES] + [('bankroll', '按本金自动选场')])
         combo('character', '使用角色', '默认使用大厅当前角色。指定角色后才打开角色选择。',
               [('使用当前角色', 'auto'), *((name, name, f'{skill}　{SKILL_TEXT[name]}') for name, skill in SKILLS.items())])
-        combo('valuation_source', '终拍估值来源', '用于计算终拍预算，仍受钱包、费用和分场上限约束。',
-              [(label, key) for key, label in VALUATION_SOURCES.items()])
         combo('final_bid_strategy', '终拍加价策略', '确认场次与步长后只提交固定金额，不点浮动最低价。',
               [(label, key) for key, label in FINAL_BID_STRATEGIES.items()])
         number(basic, 'matches', '自动对局数', '默认一局，填 0 持续运行，可随时用一条龙停止。', 999999)
@@ -103,7 +101,7 @@ class AuctionSettingInterface(VerticalScrollInterface):
         number(guard, 'max_total_loss', '累计净亏损止损', '完成本局后检查，达到限制即停止。0 表示关闭。', 2000000000)
         toggle(guard, 'allow_early', '允许付费提前抢拍', '第2、3回合按私密信息优势评估；菲欧妮第4回合也会评估额外线索价值。')
         number(guard, 'max_early_fee', '单局抢拍费上限', '每局最多确认一次。', 10_000_000)
-        number(guard, 'public_opening_reserve', '大众场抢拍报价预留', '本机终拍开盘曾显示80,000，取同场已见较高报价预留。填0关闭大众场抢拍。', 100_000_000)
+        number(guard, 'public_opening_reserve', '大众场抢拍报价预留', '取同场已确认的较高报价预留。填0关闭大众场抢拍。', 100_000_000)
         for venue, fee in ENTRY_FEES.items():
             if fee == 0:
                 continue
@@ -112,8 +110,7 @@ class AuctionSettingInterface(VerticalScrollInterface):
             reserve.setValue((options.get('opening_bids') or {}).get(fee, 0), emit_signal=False)
             reserve.value_changed.connect(partial(self._save_mapped, 'opening_bids', fee))
             guard.addSettingCard(reserve)
-        toggle(guard, 'venue_predictor', '分场训练与预测', '三场分别学习。观察中或已通过验证的分场估值都可能进一步收紧报价。')
-        toggle(guard, 'independent_hud', '独立预测器悬浮窗', '综合估值开启此项时，缺少同一局的有效预测将暂停终拍出价和备价。')
+        toggle(guard, 'venue_predictor', '分场训练与预测', '依赖配套预测器。仅已通过验证的同场模型可以收紧报价。')
         return column
 
     def _save_mapped(self, key, index, value):

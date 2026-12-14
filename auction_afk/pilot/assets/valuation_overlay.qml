@@ -19,12 +19,13 @@ Rectangle {
     property string basisText
 
     x: logBox.x
-    y: logBox.y + logBox.height * (1 - logBox.scale) - height * scale - 6
+    readonly property real aboveLog: logBox.y + logBox.height * (1 - logBox.scale) - height * scale - 6
+    y: aboveLog >= 0 ? aboveLog : Math.min(hud.height - height * scale, logBox.y + logBox.height + 6)
     width: logBox.width
     height: 80
     scale: logBox.scale
     transformOrigin: Item.TopLeft
-    visible: logBox.visible && y >= 0
+    visible: y >= 0
     color: hud.panelBg
     border.color: hud.themeColor
     border.width: 1

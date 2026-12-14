@@ -16,7 +16,7 @@ class VenueProofTests(unittest.TestCase):
         self.cycle = AuctionCycle(DEFAULTS | {'venue':target, 'decision_mode': mode})
         self.ctrl = Mock()
         self.ctrl.screenshot.return_value = (0,object())
-        self.host = SimpleNamespace(settings={'automatic':True}, cycle=self.cycle, reader=Mock(),
+        self.host = SimpleNamespace(sidecar_startup=Mock(), settings={'automatic':True}, cycle=self.cycle, reader=Mock(),
                                     ctx=SimpleNamespace(controller=self.ctrl,run_context=SimpleNamespace(is_context_running=True)),
                                     game_is_foreground=lambda:True,journal=Mock())
         self.host.reader.blocks_background_click.return_value = False
