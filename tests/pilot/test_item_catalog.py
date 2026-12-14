@@ -124,12 +124,9 @@ class ItemCatalogTest(unittest.TestCase):
         self.assertTrue(estimate_from_board(snapshot)['conflict'])
 
     def test_visual_candidate_does_not_raise_opening_floor(self):
-        from auction_afk.pilot.advice import final_floor_cap
-        from auction_afk.pilot.catalog_valuation import price_index
-        prices = price_index()[0]
         sample = {'kind': 'outline', 'row': 1, 'col': 1, 'width': 1, 'height': 1,
                   'quality': 'A', 'category': None, 'visual_match': {'price': 999999}}
         estimate = estimate_from_board({'board': {'items': [sample]}})
-        snapshot = {'independent_valuation': estimate, 'balance': 1000000, 'spent_this_match': 0,
-                    'limits': {'min_profit': 0, 'risk_reserve': 0, 'max_final_bid': 1000000}}
-        self.assertEqual(final_floor_cap(snapshot), prices[None, 'A', (1, 1)][0])
+        self.assertIsNotNone(estimate)
+        del sample['visual_match']
+        self.assertEqual(estimate, estimate_from_board({'board': {'items': [sample]}}))

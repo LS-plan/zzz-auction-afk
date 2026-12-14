@@ -26,18 +26,16 @@ DEFAULTS = {
     'keep_diamond_loot': False,
     'auto_convert_loot': True,
     'decision_mode': 'local',
-    'predictor_review': False,
     'independent_hud': True,
     'venue_predictor': True,
     'predictor_source': '',
     'predictor_python': '',
     'allow_early': False,
-    'early_covered_trial': False,
     'public_opening_reserve': 80_000,
 }
 DECISION_MODES = {'local': '限价竞拍', 'lie_flat': '自动分红'}
-VALUATION_SOURCES = {'mixed': '综合（独立优先）', 'independent': '独立估值', 'screen': '界面参考估值', 'hybrid': '混合模型（离线策略）'}
-FINAL_BID_STRATEGIES = {'gradual': '逐步加价', 'one_shot': '上限一口价', 'dynamic_rl': 'RL 动态博弈（Step 5）'}
+VALUATION_SOURCES = {'mixed': '综合（独立优先）', 'independent': '独立估值', 'screen': '界面参考估值'}
+FINAL_BID_STRATEGIES = {'gradual': '逐步加价', 'one_shot': '上限一口价'}
 
 
 def decision_mode_for(data: dict[str, Any]) -> str:
@@ -74,6 +72,9 @@ def save_setting(path: Path, name: str, value: Any) -> None:
 
 def config_for(data_dir: Path) -> dict[str, Any]:
     data = read_settings(data_dir / 'settings.yml')
+    if (data.get('predictor_review') or data.get('early_covered_trial')
+            or data.get('valuation_source') == 'hybrid' or data.get('final_bid_strategy') == 'dynamic_rl'):
+        raise ValueError('请先关闭旧版复核和试抢，并选择支持的估值及终拍策略')
     decision_mode = decision_mode_for(data)
     options = DEFAULTS | {key: data[key] for key in DEFAULTS if key in data}
     # Older builds allowed a multiplier above 100. In the range-position model,
@@ -114,11 +115,10 @@ def config_for(data_dir: Path) -> dict[str, Any]:
         raise ValueError('各场终拍硬上限应为非负整数或留空')
     limits['max_final_bids'] = venue_hard
     opening = data.get('opening_bids', {})
-    if (type(options['predictor_review']) is not bool or type(options['venue_predictor']) is not bool
+    if (type(options['venue_predictor']) is not bool
             or type(options['independent_hud']) is not bool
             or not all(isinstance(options[k], str) for k in ('predictor_source', 'predictor_python'))
             or type(options['allow_early']) is not bool
-            or type(options['early_covered_trial']) is not bool
             or not isinstance(opening, dict)) or any(
         type(fee) is not int or fee < 0 or type(bid) is not int or bid <= 0 for fee, bid in opening.items()
     ):

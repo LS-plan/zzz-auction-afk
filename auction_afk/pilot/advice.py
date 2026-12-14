@@ -10,7 +10,6 @@ from uuid import uuid4
 
 from .catalog_valuation import estimate_from_board
 from .companion import constrain_target, refine_cell_mean, value_interval
-from .hybrid_policy import hybrid_assessment, hybrid_clue_evaluation, hybrid_final_bid_decision
 from .item_details import item_key, resolve_item
 from .miyabi import category_clue_gain, clue_priority, role_context
 from ..const import ARENA_BID_STEPS, ARENA_DISPLAY_NAMES, EMPTY_AUCTION_SECONDS
@@ -18,7 +17,6 @@ from .reader import CATEGORIES, VENUES, empty_auction, parse_stat
 from .role_clues import role_clue_score, role_name
 from .yeshunguang import yeshunguang_category_gain, yeshunguang_clue_priority, yeshunguang_context
 
-SPENDING = {'BUY_CLUE', 'BID_CLUE', 'BID_FINAL', 'EARLY_AUCTION'}
 LIVE_PHASES = {'CLUE_PURCHASE', 'PUBLIC_CLUE', 'CLUE_AUCTION', 'FINAL_AUCTION'}
 FINAL_CONFIRM_SECONDS = 8
 CATALOG_BID_BASIS = '图鉴估值（最低～均价）'
@@ -380,10 +378,6 @@ class MatchMemory:
         if lie_flat or (snapshot.get('cell_mean_evidence') or {}).get('status') == 'conflict':
             allowed.append('CONTINUE' if phase in {'CLUE_PURCHASE', 'PUBLIC_CLUE'} else 'PASS')
             return
-        trial = (snapshot.get('early_auction') or {}).get('covered_trial') is True
-        if trial and phase != 'FINAL_AUCTION' and early_fee_ceiling(snapshot) is not None:
-            allowed.append('EARLY_AUCTION')
-            return
         if phase == 'CLUE_PURCHASE':
             remaining = snapshot.get('remaining_purchases')
             has_free = any(c.get('free_claim') and c.get('available') and c.get('price') == 0
@@ -439,19 +433,6 @@ class MatchMemory:
             cap = final_bid_cap(snapshot)
             if not valid_venue_quote(snapshot, final) or cap is None:
                 return
-            if snapshot.get('final_bid_strategy') == 'dynamic_rl':
-                decision = hybrid_final_bid_decision(
-                    snapshot, cap=cap, minimum=minimum, step=step, highest_bid=final.get('highest_bid'),
-                )
-                final['dynamic_rl_decision'] = decision
-                if decision['action'] == 'BID_FINAL' and decision['amount'] is not None and cap >= minimum:
-                    maximum = minimum + ((cap - minimum) // step) * step
-                    final['legal_bids'] = list(range(minimum, min(maximum, minimum + 49 * step) + 1, step))
-                    if decision['amount'] not in final['legal_bids']:
-                        final['legal_bids'].append(decision['amount'])
-                        final['legal_bids'].sort()
-                    allowed.append('BID_FINAL')
-                return
             if cap >= minimum:
                 maximum = minimum + ((cap - minimum) // step) * step
                 if snapshot.get('final_bid_strategy') == 'one_shot':
@@ -498,17 +479,10 @@ def bid_valuation(snapshot: dict[str, Any]) -> tuple[int, int, str] | None:
     return ui
 
 
-def _use_hybrid_final(snapshot: dict[str, Any]) -> bool:
-    return snapshot.get('valuation_source') == 'hybrid' or snapshot.get('decision_mode') == 'hybrid_rl'
-
-
 def reference_target(snapshot: dict[str, Any]) -> int | None:
     evidence = snapshot.get('cell_mean_evidence') or {}
     if evidence.get('status') == 'conflict':
         return None
-    if _use_hybrid_final(snapshot):
-        if assessed := hybrid_assessment(snapshot):
-            return constrain_target(snapshot, assessed['target_budget'])
     valuation_range = bid_valuation(snapshot)
     if valuation_range is None:
         return None
@@ -528,12 +502,6 @@ def bid_basis_text(snapshot: dict[str, Any]) -> str:
     if evidence.get('status') in {'bounded', 'exact'}:
         return (f"全仓格均价可行箱值 {evidence['low']:,}～{evidence['high']:,}，"
                 f"预算基准 {reference_target(snapshot) or 0:,}。")
-    if _use_hybrid_final(snapshot):
-        if assessed := hybrid_assessment(snapshot):
-            tag = '精确锁价' if assessed['exact_override'] else '预测箱值'
-            beta_tag = f"β={assessed['beta']:.2f}·自适应" if assessed.get('adaptive') else f"β={assessed['beta']:.2f}"
-            return (f"混合模型（{assessed['venue']} {beta_tag}）{tag} "
-                    f"{assessed['predicted_value']:,}，预算基准 {assessed['target_budget']:,}；")
     selected = bid_valuation(snapshot)
     if selected is None:
         return ''
@@ -622,27 +590,12 @@ def early_confirmation_is_worthwhile(snapshot, quote, price, cap) -> bool:
             and type(cap) is int and 0 <= cap - price < 2 * step)
 
 
-def final_floor_cap(snapshot: dict[str, Any]) -> int:
-    estimate = snapshot.get('independent_valuation') or {}
-    direct = snapshot.get('local_valuation') or {}
-    cells = snapshot.get('cell_mean_evidence') or {}
-    if cells.get('status') == 'conflict' or estimate.get('conflict'):
-        return 0
-    candidates = [direct.get('low'), cells.get('low') if cells.get('status') in {'exact', 'bounded'} else None]
-    candidates.append(estimate.get('visible_item_floor'))
-    floor = max((v for v in candidates if type(v) is int), default=0)
-    if type(snapshot.get('spent_this_match')) is not int or type(snapshot.get('balance')) is not int:
-        return 0
-    return max(0, usable_cap(snapshot, floor))
-
-
 def early_fee_ceiling(snapshot: dict[str, Any]) -> int | None:
     """Value the chance to stop competitors collecting the remaining rounds of information."""
     early = snapshot.get('early_auction') or {}
     fee, start = early.get('fee'), early.get('starting_bid')
-    trial = early.get('covered_trial') is True
     is_fione = role_name(snapshot) == '菲欧妮'
-    if (snapshot.get('round') not in ((2, 3, 4) if trial or is_fione else (2, 3)) or snapshot.get('early_final') or not early.get('available')
+    if (snapshot.get('round') not in ((2, 3, 4) if is_fione else (2, 3)) or snapshot.get('early_final') or not early.get('available')
             or type(fee) is not int or fee <= 0 or type(start) is not int or start <= 0
             or snapshot.get('leading_clue') is not None):
         return None
@@ -660,34 +613,29 @@ def early_fee_ceiling(snapshot: dict[str, Any]) -> int | None:
     strategy_cap = final_bid_cap(snapshot)
     if strategy_cap is None or start > strategy_cap:
         return None
-    if trial:
+    if not known:
+        return None
+    # Only private information can justify paying to cut off future public rounds.
+    # Discount its value across four bidders, without assuming we win the box.
+    edge = known['low'] - (shared['low'] if shared else 0)
+    margin = known['low'] - spent - start - limits['min_profit'] - limits['risk_reserve']
+    # Two extra random clues may help a Fione player, but do not add any
+    # assumed box value. Only discount the price of an existing private advantage.
+    extra = min(fee // 4, max(edge, 0) // 16) if is_fione else 0
+    ceiling = min(edge // 4 + extra, margin // 4, balance - start, fee_limit)
+    if snapshot.get('round') == 4:
+        # No future rounds remain to cut off. Only price the two extra random
+        # clues against the unresolved part of this player's final bid budget.
         ui = snapshot.get('ui_reference') or {}
-        low, high = ui.get('low'), ui.get('high')
-        if type(low) is not int or type(high) is not int or not 0 < low <= high:
+        high = ui.get('high')
+        if type(high) is not int or known.get('high') == known['low']:
             return None
-        ceiling = min(low - spent - start - limits['min_profit'] - limits['risk_reserve'], balance - start, fee_limit)
-    else:
-        if not known:
-            return None
-        # Only private information can justify paying to cut off future public rounds.
-        # Discount its value across four bidders, without assuming we win the box.
-        edge = known['low'] - (shared['low'] if shared else 0)
-        margin = known['low'] - spent - start - limits['min_profit'] - limits['risk_reserve']
-        # Two extra random clues may help a Fione player, but do not add any
-        # assumed box value. Only discount the price of an existing private advantage.
-        extra = min(fee // 4, max(edge, 0) // 16) if is_fione else 0
-        ceiling = min(edge // 4 + extra, margin // 4, balance - start, fee_limit)
-        if snapshot.get('round') == 4:
-            # No future rounds remain to cut off. Only price the two extra random
-            # clues against the unresolved part of this player's final bid budget.
-            ui = snapshot.get('ui_reference') or {}
-            high = ui.get('high')
-            if type(high) is not int or known.get('high') == known['low']:
-                return None
-            if type(known.get('high')) is int:
-                high = min(high, known['high'])
-            uncertain = max(0, min(high, hard + spent + limits['risk_reserve'] + limits['min_profit']) - known['low'])
-            ceiling = min(ceiling, uncertain // 40)
+        if type(known.get('high')) is int:
+            high = min(high, known['high'])
+        if hard is not None:
+            high = min(high, hard + spent + limits['risk_reserve'] + limits['min_profit'])
+        uncertain = max(0, high - known['low'])
+        ceiling = min(ceiling, uncertain // 40)
     return ceiling if ceiling >= fee else None
 
 
@@ -703,8 +651,6 @@ def can_take_clue(snapshot: dict[str, Any], card: dict[str, Any], field: str) ->
     if card.get('free_claim') and (card['information_score'] <= 0 or
             (role_name(snapshot) == '佩洛伊斯' and (snapshot.get('round') or 0) < 4 and card['information_score'] < 3)):
         return False
-    if snapshot.get('decision_mode') == 'hybrid_rl' and 'rl_allow' in card:
-        return bool(card['rl_allow'])
     if field == 'price' and snapshot.get('remaining_purchases') == 0 and not card.get('free_claim'):
         return False
     if 'miyabi' in snapshot:
@@ -719,8 +665,6 @@ def can_take_clue(snapshot: dict[str, Any], card: dict[str, Any], field: str) ->
 def _clue_sort_key(snapshot: dict[str, Any], card: dict[str, Any], field: str) -> tuple[Any, ...]:
     price = card.get(field)
     price_val = price if type(price) is int else 10**12
-    if snapshot.get('decision_mode') == 'hybrid_rl' and 'rl_utility' in card:
-        return (float(card['rl_utility']), bool(card.get('outbid_self')), -price_val, -card['slot'])
     if 'yeshunguang' in snapshot:
         return (card['information_score'], card.get('category_gain', 0.0),
                 bool(card.get('outbid_self')), -price_val, -card['slot'])
@@ -731,7 +675,7 @@ def _clue_sort_key(snapshot: dict[str, Any], card: dict[str, Any], field: str) -
 def _best_value_clue(snapshot: dict[str, Any], cards: list[dict[str, Any]], field: str) -> dict[str, Any]:
     # Compare like-for-like estimates. If the frame lacks a reference interval,
     # retain the role's priority order and the price tie-breaker.
-    compare_cost = snapshot.get('decision_mode') != 'hybrid_rl' and all(
+    compare_cost = all(
         type(card.get('information_value_estimate')) is int for card in cards
     )
 
@@ -763,18 +707,6 @@ def select_auction_clue(snapshot: dict[str, Any]) -> tuple[dict[str, Any], str |
         return None
 
     ranked = sorted(candidates, key=lambda c: _clue_sort_key(snapshot, c, 'next_bid'), reverse=True)
-    if snapshot.get('decision_mode') == 'hybrid_rl':
-        rl_allowed = [c for c in ranked if c.get('rl_allow') is True or c['next_bid'] == 0]
-        if not rl_allowed:
-            return None
-        top = rl_allowed[0]
-        if top['next_bid'] <= min(balance, top['clue_cap']):
-            return top, None
-        for backup in rl_allowed[1:]:
-            if backup['next_bid'] <= min(balance, backup['clue_cap']):
-                return backup, f"第 {top['slot']} 张超RL上限，转拍第二优先"
-        return None
-
     primary_min = 7 if 'yeshunguang' in snapshot else 6
     affordable = [card for card in ranked if card['next_bid'] <= min(balance, card['clue_cap'])]
     primary = [card for card in affordable if card['next_bid'] == 0 or card['information_score'] >= primary_min]
@@ -861,29 +793,17 @@ def prepare_policy(snapshot: dict[str, Any]) -> None:
         base_price = price if price is not None else min(visible_prices, default=0)
         cap = base_price * multiplier
         card['information_score'] = score
-        card.pop('rl_allow', None)
-        card.pop('rl_utility', None)
-        if snapshot.get('decision_mode') == 'hybrid_rl' and snapshot['phase'] in {'CLUE_PURCHASE', 'CLUE_AUCTION'}:
-            rl = hybrid_clue_evaluation(snapshot, card, phase=snapshot['phase'], base_price=base_price)
-            if rl is not None:
-                card['rl_allow'] = rl['allow']
-                card['rl_utility'] = rl['utility']
-                cap = rl['cap']
-                if rl.get('note'):
-                    prev_note = card.get('role_note')
-                    card['role_note'] = f"{rl['note']}｜{prev_note}" if prev_note else rl['note']
-        else:
-            span = snapshot.get('ui_reference') or {}
-            low, high = span.get('low'), span.get('high')
-            hard = snapshot['limits'].get('max_final_bid')
-            if type(low) is int and type(high) is int and high >= low:
-                # Heuristic value of information. A clue only refines part of the
-                # uncertain value, and the benefit is discounted across four bidders.
-                uncertainty = min(high - low, hard) if type(hard) is int else high - low
-                card['information_value_estimate'] = uncertainty * min(max(score, 0), 12) // (4 * 20)
-                cap = min(cap, card['information_value_estimate'])
-            if hard == 0:
-                cap = 0
+        span = snapshot.get('ui_reference') or {}
+        low, high = span.get('low'), span.get('high')
+        hard = snapshot['limits'].get('max_final_bid')
+        if type(low) is int and type(high) is int and high >= low:
+            # Heuristic value of information. A clue only refines part of the
+            # uncertain value, and the benefit is discounted across four bidders.
+            uncertainty = min(high - low, hard) if type(hard) is int else high - low
+            card['information_value_estimate'] = uncertainty * min(max(score, 0), 12) // (4 * 20)
+            cap = min(cap, card['information_value_estimate'])
+        if hard == 0:
+            cap = 0
         card['clue_cap'] = min(configured, cap) if configured is not None else cap
     snapshot['limits']['max_clue_bid'] = max((card['clue_cap'] for card in cards), default=configured or 0)
 
@@ -939,7 +859,7 @@ def local_advice(snapshot: dict[str, Any]) -> dict[str, Any]:
         ceiling = early_fee_ceiling(snapshot)
         if ceiling is not None:
             early = snapshot['early_auction']
-            basis = '单次试抢，界面估值下限覆盖预留' if early.get('covered_trial') else '私密线索提高已知下界'
+            basis = '私密线索提高已知下界'
             if role_name(snapshot) == '菲欧妮':
                 basis += '，成功发起后额外获得两条随机线索'
             return result(snapshot, 'EARLY_AUCTION',
@@ -956,13 +876,6 @@ def local_advice(snapshot: dict[str, Any]) -> dict[str, Any]:
     if 'BID_FINAL' in allowed:
         prices = snapshot['final_auction']['legal_bids']
         budget_basis = bid_basis_text(snapshot)
-        if snapshot.get('final_bid_strategy') == 'dynamic_rl':
-            dec = snapshot['final_auction'].get('dynamic_rl_decision') or {}
-            bid_val = dec.get('amount', prices[0])
-            bid_cap = dec.get('max_amount', prices[-1])
-            tag = dec.get('tag') or 'RL动态博弈'
-            return result(snapshot, 'BID_FINAL', budget_basis + f'{tag}，报价 {bid_val:,}。',
-                          value=bid_val, cap=bid_cap)
         if snapshot.get('final_bid_strategy') == 'one_shot':
             return result(snapshot, 'BID_FINAL', budget_basis + '报到最高可达上限，被超出后不再追价。',
                           value=prices[-1], cap=prices[-1])
@@ -998,12 +911,6 @@ def local_advice(snapshot: dict[str, Any]) -> dict[str, Any]:
             reason = ('图鉴约束冲突，暂无可用的游戏参考下限。'
                       if (snapshot.get('independent_valuation') or {}).get('conflict') else '等待可核实的终拍估值。')
             return result(snapshot, 'WAIT', reason, confidence='low', missing=['valuation_source'])
-        if snapshot.get('final_bid_strategy') == 'dynamic_rl':
-            dec = final.get('dynamic_rl_decision') or {}
-            if dec.get('action') == 'WAIT':
-                return result(snapshot, 'WAIT', dec.get('tag') or 'RL动态博弈·等待更佳出价时机。')
-            if dec.get('action') == 'PASS' and dec.get('tag'):
-                return result(snapshot, 'PASS', bid_basis_text(snapshot) + f"{dec['tag']}（最低出价 {minimum:,}）。")
         if cap >= minimum and (snapshot.get('seconds_left') or 0) > FINAL_CONFIRM_SECONDS:
             return result(snapshot, 'WAIT', f'终拍保留次数，最后 {FINAL_CONFIRM_SECONDS} 秒复核报价。')
         return result(snapshot, 'PASS', bid_basis_text(snapshot) + f'最低出价 {minimum:,} 已超过上限 {max(cap, 0):,}。')
