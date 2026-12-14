@@ -23,7 +23,6 @@ class AuctionStrategyEnum(Enum):
         "预测器智能联动（新贵场·叶瞬光全自动闭环）",
         "predictor_smart_play",
     )
-    VENUE_PILOT = ConfigItem("分场限价领拍（独立设置）", "venue_pilot")
     PUBLIC_SNIPE_20W = ConfigItem("大众场跟拍收手（默认20万+公共最低价保底）", "public_snipe_20w")
     PURE_AFK_DIVIDEND = ConfigItem("纯挂机不出价（零操作刷局吃分红）", "pure_afk_dividend")
     SMART_FLOOR_ARBITRAGE = ConfigItem("智能保底捡漏挂机（零线索按ref_min必赚跟拍）", "smart_floor_arbitrage")

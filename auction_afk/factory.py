@@ -39,16 +39,9 @@ class AuctionAfkFactory(ApplicationFactory):
             group_id: 应用组 ID。
 
         Returns:
-            原生挂机或分场领拍应用实例。
+            AuctionAfkApp 实例。
         """
         config = self.create_config(instance_idx, group_id)
-        if config.strategy == "venue_pilot":
-            from .pilot.app import AuctionAdvisorApp
-            from .pilot.profile import instance_dir
-
-            return AuctionAdvisorApp(
-                self.ctx, instance_dir(self.data_dir, instance_idx), config.predictor_dir
-            )
         return AuctionAfkApp(
             ctx=self.ctx,
             config=config,
