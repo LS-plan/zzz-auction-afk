@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from auction_afk.pilot.advice import MatchMemory, final_bid_cap
+from auction_afk.pilot.advice import MatchMemory, final_bid_cap, local_advice
 from auction_afk.pilot.automation import AuctionCycle, draft_raise
 from auction_afk.pilot.bridge import PilotBridge
 from auction_afk.pilot.reader import confirmed_clue_facts
@@ -62,11 +62,12 @@ def test_only_current_venue_step_can_release_a_bid_or_leading_draft(
         "ui_spent": 0,
         "allowed_actions": ["WAIT"],
         "ui_reference": {"low": 10 * step, "high": 10 * step},
-        "valuation_source": "screen",
+        "request_id": "r", "hud_final_value": 10 * step,
+        "decision": {"final_bid": {"action": "bid", "walk_away_bid": 8 * step, "remaining_bid_slots": 4}},
         "limits": LIMITS | {"max_final_bid": 6 * step - 1, "risk_reserve": 0},
         "final_auction": quote,
     }
-    MatchMemory._allow(snapshot)
+    local_advice(snapshot)
     assert snapshot["final_auction"]["legal_bids"] == [5 * step]
     bid = {"action": "BID_FINAL", "amount": 5 * step}
     assert cycle.command(snapshot, snapshot, bid, 10).final_bid.value == 5 * step
@@ -93,8 +94,8 @@ def test_only_current_venue_step_can_release_a_bid_or_leading_draft(
     for delta, tick in [
         ({"venue_conflict": True}, step),
         ({"venue_confirmed": False}, step),
-        ({"hud_required": True}, step),
-        ({"venue_prediction": {"status": "active"}}, step),
+        ({"hud_final_value": None}, step),
+        ({"decision": None}, step),
         ({}, wrong),
     ]:
         altered = {"step": tick, "minimum_bid": 4 * step + tick}
@@ -103,7 +104,7 @@ def test_only_current_venue_step_can_release_a_bid_or_leading_draft(
             | delta
             | {"final_auction": quote | altered, "allowed_actions": ["WAIT"]}
         )
-        MatchMemory._allow(snap)
+        local_advice(snap)
         assert not snap["final_auction"]["legal_bids"]
         assert cycle.leading_draft(lead | altered, snap) is None
         assert cycle.command(snap, snap, bid, 11) is None
@@ -126,10 +127,10 @@ def test_per_venue_override_cannot_remove_general_cap() -> None:
             "ui_reference": {"low": 400_000, "high": 400_000},
         },
         limits,
-        valuation_source="screen",
     )
+    snap.update(hud_final_value=400_000, decision=dict(final_bid=dict(action='bid', walk_away_bid=200_000)))
     assert final_bid_cap(snap) == 80_000
-    assert final_bid_cap(snap | {"hud_required": True}) is None
+    assert final_bid_cap(snap | {"decision": None}) is None
 
 
 def test_clues_require_two_raw_frames_and_never_cross_match_or_conflict() -> None:
@@ -338,3 +339,30 @@ def test_prerelease_requires_version_and_binary_identity(tmp_path: Path) -> None
         exe.write_bytes(b"other build")
         with patch.object(client, "_get_json", side_effect=[{"version": version}, health]):
             assert client.configured_release_mismatch(str(tmp_path))
+
+
+def test_decision_rejects_old_matches_withdrawals_and_disconnects(monkeypatch):
+    from auction_afk.pilot import release_predictor as bridge
+
+    monkeypatch.setattr(bridge, "monotonic", lambda: 12.0)
+    session = bridge.ReleaseSession()
+    session.online = session.policy = True
+    snap = dict(match_id="m", venue="大众场", venue_confirmed=True, phase="FINAL_AUCTION", round=4)
+    key = bridge.match_key("m")
+    payload = dict(seq=2, captured=11.5, match_key=key, venue="dazhong", phase=snap["phase"], round=4)
+    pick = dict(ready=True, committed=True, round_num=4, arena="public", phase="FINAL_BID",
+                final_bid=dict(action="bid", walk_away_bid=180_000, remaining_bid_slots=3))
+    reply = dict(seq=2, capture=True, match_key=key, decision=pick)
+    session.accept(payload, reply, 0)
+    assert session.decision(snap)["final_bid"] == pick["final_bid"]
+    for delta in (dict(match_id="b"), dict(venue="新贵场"), dict(round=3), dict(panel="TABLE"), dict(venue_conflict=True)):
+        assert session.decision(snap | delta) is None
+    session.generation += 1
+    session.accept(payload, reply, 0)
+    assert session.decision(snap) is None
+    session.accept(payload, reply, 1)
+    assert session.decision(snap)
+    session.accept(payload, reply | dict(capture=False), 1)
+    assert not session.connected() and session.decision(snap) is None
+    session.accept(payload | dict(captured=10), reply, 1)
+    assert session.decision(snap) is None

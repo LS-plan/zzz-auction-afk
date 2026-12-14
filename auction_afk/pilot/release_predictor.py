@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from .advice import clue_limit
 from .bridge import PilotBridge, compatible, local_windows_session
 from .forwarded_clues import ConfirmedClues
 from .header_hint import auction_header_signature
@@ -59,6 +60,12 @@ class ReleaseSession(Event):
         super().__init__()
         self.client = PilotBridge()
         self.online = False
+        self.profile = None
+        self.policy = False
+        self.heartbeat = None
+        self.reply = None
+        self.generation = 0
+        self.rush = None
         self.last_match = None
         self.identity_protocol = False
         self.pilot_clues = False
@@ -78,13 +85,68 @@ class ReleaseSession(Event):
         self.final_context = None
         self.forecast = None
 
+    def connected(self) -> bool:
+        return bool(self.online and self.policy and not self.is_set() and self.heartbeat is not None
+                    and 0 <= monotonic() - self.heartbeat <= 1.5)
+
+    def accept(self, payload: dict, response: dict, generation: int) -> None:
+        if not (response.get('capture') is True and response.get('seq') == payload['seq']):
+            self.reply = self.heartbeat = self.rush = None
+            return
+        self.heartbeat = payload['captured']
+        decision = response.get('decision')
+        if (not isinstance(decision, dict) or not payload.get('match_key')
+                or response.get('match_key') != payload['match_key'] or not decision.get('committed')
+                or not decision.get('ready') or decision.get('round_num') != payload['round']):
+            self.reply = None
+            return
+        # 倒计时、解释文案不参与复核。允许相同的决策随下一帧续期。
+        fields = {
+            'prediction': ('p10', 'median_total', 'p90'),
+            'early_auction': ('action', 'rush_cost'),
+            'clue_buy': ('action', 'slot', 'text', 'cost'),
+            'clue_auction': ('action', 'slot', 'text', 'current_cost', 'safe_auction_cap'),
+            'final_bid': ('action', 'walk_away_bid', 'remaining_bid_slots'),
+        }
+        if any(not isinstance(decision.get(k, {}), dict) for k in fields):
+            self.reply = None
+            return
+        approved = {key: decision.get(key) for key in ('arena', 'phase', 'venue_cap')}
+        for key, names in fields.items():
+            approved[key] = {name: decision.get(key, {}).get(name) for name in names}
+        self.reply = generation, payload, approved
+
+    def decision(self, snapshot: dict) -> dict | None:
+        reply = self.reply
+        if (not self.connected() or not reply or self.forecast_blocked or snapshot.get('panel')
+                or snapshot.get('venue_conflict') or snapshot.get('venue_confirmed') is not True):
+            return None
+        generation, payload, decision = reply
+        arena, venue = VENUES.get(snapshot.get('venue'), (None, None))
+        phase = snapshot['phase']
+        if (generation != self.generation or payload['match_key'] != match_key(snapshot['match_id'])
+                or payload['phase'] != phase or payload['venue'] != venue or payload['round'] != snapshot.get('round')
+                or decision.get('arena') != arena or not 0 <= monotonic() - payload['captured'] <= 1.5
+                or decision.get('phase') != {'CLUE_PURCHASE': 'CLUE_BUY', 'FINAL_AUCTION': 'FINAL_BID'}.get(phase, phase)):
+            return None
+        return decision
+
+    def authorize_rush(self, snapshot: dict, fee: int) -> None:
+        self.rush = (snapshot['match_id'], snapshot['venue'], snapshot['round'], fee), monotonic()
+
+    def rush_valid(self, snapshot: dict, fee: int) -> bool:
+        return bool(self.connected() and self.rush and snapshot.get('venue_confirmed') and not snapshot.get('venue_conflict')
+                    and self.rush[0] == (snapshot['match_id'], snapshot['venue'], snapshot['round'], fee)
+                    and 0 <= monotonic() - self.rush[1] <= 2.5)
+
     def sent(self, match: str, action: str) -> None:
         self.action = match, action, monotonic()
 
     def observe(self, snapshot: dict, frame: np.ndarray | None, captured: float, raw: dict | None = None) -> None:
         """只从 RGB 帧提取标题签名，队列只保留最新一份提示。"""
         if not self.online or not self.identity_protocol or self.is_set() or self.session_id is None or frame is None:
-            self.forecast = None
+            self.forecast = self.reply = self.heartbeat = self.rush = None
+            self.generation += 1
             return
         phase, panel = snapshot['phase'], snapshot.get('panel')
         venue = (VENUES[snapshot['venue']][1] if snapshot.get('venue') in VENUES
@@ -111,7 +173,15 @@ class ReleaseSession(Event):
                 self.forecast = None
             self.forecast_inputs = inputs
             self.forecast_blocked = blocked
-        context = key, phase, panel, clue_count, final.get('own_bid'), final.get('remaining_bids'), extra
+        if phase != 'FINAL_AUCTION':
+            self.forecast_blocked = False
+        cards = tuple((c.get('slot'), c.get('description'), c.get('price'), c.get('next_bid'), c.get('available'))
+                      for c in snapshot.get('clue_candidates', ()))
+        context = (key, phase, panel, clue_count, final.get('own_bid'), final.get('remaining_bids'), extra,
+                   final.get('highest_bid'), snapshot.get('spent_this_match'), cards, snapshot.get('remaining_purchases'))
+        if context != self.last_context:
+            self.generation += 1
+            self.reply = None
         now = monotonic()
         if self.last_context == context and now - self.last_sync < .24:
             return
@@ -127,12 +197,15 @@ class ReleaseSession(Event):
         if self.identity_protocol and venue and snapshot.get('match_id'):
             payload['match_key'] = match_key(snapshot['match_id'])
             payload.update(extra)
+        if self.policy:
+            payload.update(policy=True, profile=self.profile, highest=final.get('highest_bid'),
+                           max_clue_cost=clue_limit(snapshot), seconds=snapshot.get('seconds_left'))
         try:
             self.sync.get_nowait()
         except Empty:
             pass
         try:
-            self.sync.put_nowait(payload)
+            self.sync.put_nowait((self.generation, payload) if self.policy else payload)
         except Full:
             pass
 
@@ -252,18 +325,24 @@ def start_in_background(directory: str, log: Callable[[str], None]) -> ReleaseSe
                     return
                 session.identity_protocol = health.get('match_identity_protocol') == 2
                 session.pilot_clues = health.get('pilot_clues') is True
+                session.policy = health.get('pilot_policy') == 1 and session.identity_protocol and session.pilot_clues
+                if not session.policy:
+                    session.online = False
+                    log('预测器不支持分场决策，已暂停自动匹配与付款。')
+                    return
                 telemetry = PilotBridge()
                 logged = False
                 last_forecast_poll = 0.0
                 while not session.is_set():
                     try:
-                        payload = session.sync.get(timeout=.25)
+                        generation, payload = session.sync.get(timeout=.25)
                     except Empty:
                         continue
-                    response = telemetry._post_json(f'{telemetry.base_url}/api/bridge/pilot108',payload,timeout_sec=.35)
+                    response = telemetry._post_json(f'{telemetry.base_url}/api/bridge/pilot108',payload,timeout_sec=.8)
                     if not response or response.get('accepted') is not True:
-                        session.forecast = None
+                        session.forecast = session.reply = session.heartbeat = session.rush = None
                         continue
+                    session.accept(payload, response, generation)
                     if not logged:
                         log('独立预测器已接收同一会话的阶段与 OCR 区域提示。')
                         logged = True
