@@ -3,38 +3,32 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
-import math
 
 import yaml
 
+from ..const import ARENA_ENTRY_FEES, ARENA_DISPLAY_NAMES
 from .reader import SKILLS, VENUES
 
 
 LIMITS: dict[str, int | None] = {'max_clue_bid': 0, 'max_final_bid': None, 'min_profit': 0,
                                  'risk_reserve': 50000, 'max_early_fee': 30_000}
-ENTRY_FEES = {'大众场': 0, '新贵场': 50_000, '富豪场': 100_000}
+ENTRY_FEES = {ARENA_DISPLAY_NAMES[key]: fee for key, fee in ARENA_ENTRY_FEES.items()}
 VENUE_UNLOCK_FUNDS = {'大众场': 0, '新贵场': 3_000_000, '富豪场': 10_000_000}
 DEFAULTS = {
     'matches': 1,
     'max_total_loss': 200_000,
     'character': 'auto',
     'venue': '大众场',
-    'valuation_ratio': 35.0,
-    'valuation_source': 'mixed',
     'final_bid_strategy': 'gradual',
     'automatic': False,
     'keep_diamond_loot': False,
     'auto_convert_loot': True,
     'decision_mode': 'local',
-    'independent_hud': True,
     'venue_predictor': True,
-    'predictor_source': '',
-    'predictor_python': '',
     'allow_early': False,
     'public_opening_reserve': 80_000,
 }
 DECISION_MODES = {'local': '限价竞拍', 'lie_flat': '自动分红'}
-VALUATION_SOURCES = {'mixed': '综合（独立优先）', 'independent': '独立估值', 'screen': '界面参考估值'}
 FINAL_BID_STRATEGIES = {'gradual': '逐步加价', 'one_shot': '上限一口价'}
 
 
@@ -73,22 +67,16 @@ def save_setting(path: Path, name: str, value: Any) -> None:
 def config_for(data_dir: Path) -> dict[str, Any]:
     data = read_settings(data_dir / 'settings.yml')
     if (data.get('predictor_review') or data.get('early_covered_trial')
-            or data.get('valuation_source') == 'hybrid' or data.get('final_bid_strategy') == 'dynamic_rl'):
-        raise ValueError('请先关闭旧版复核和试抢，并选择支持的估值及终拍策略')
+            or data.get('valuation_source', 'mixed') != 'mixed' or data.get('independent_hud', True) is not True
+            or data.get('final_bid_strategy') == 'dynamic_rl'):
+        raise ValueError('分场领拍需要配套预测器，请移除旧估值、复核和实验策略配置')
     decision_mode = decision_mode_for(data)
     options = DEFAULTS | {key: data[key] for key in DEFAULTS if key in data}
-    # Older builds allowed a multiplier above 100. In the range-position model,
-    # retain its most aggressive equivalent by clamping it to the upper endpoint.
-    if type(options['valuation_ratio']) in (int, float) and math.isfinite(options['valuation_ratio']):
-        options['valuation_ratio'] = min(100.0, options['valuation_ratio'])
     if options.get('max_total_loss') is None:
         options['max_total_loss'] = 0
     if (type(options['matches']) is not int or not 0 <= options['matches'] <= 999999
             or type(options['max_total_loss']) is not int or options['max_total_loss'] < 0
             or options['character'] not in ('auto', *SKILLS) or options['venue'] not in ('follow', 'bankroll', *VENUES)
-            or type(options['valuation_ratio']) not in (int, float) or not math.isfinite(options['valuation_ratio'])
-            or not 0 <= options['valuation_ratio'] <= 100
-            or options['valuation_source'] not in tuple(VALUATION_SOURCES)
             or options['final_bid_strategy'] not in tuple(FINAL_BID_STRATEGIES)
             or type(options['automatic']) is not bool
             or type(options['public_opening_reserve']) is not int or options['public_opening_reserve'] < 0
@@ -116,8 +104,6 @@ def config_for(data_dir: Path) -> dict[str, Any]:
     limits['max_final_bids'] = venue_hard
     opening = data.get('opening_bids', {})
     if (type(options['venue_predictor']) is not bool
-            or type(options['independent_hud']) is not bool
-            or not all(isinstance(options[k], str) for k in ('predictor_source', 'predictor_python'))
             or type(options['allow_early']) is not bool
             or not isinstance(opening, dict)) or any(
         type(fee) is not int or fee < 0 or type(bid) is not int or bid <= 0 for fee, bid in opening.items()
