@@ -9,10 +9,8 @@ from typing import TYPE_CHECKING, Any
 import cv2
 import numpy as np
 
-from .board import read_board, table_icon, templates
+from .board import DETAIL_TITLE, detail_close_visible, table_icon, templates
 from .clue_results import CARD_OFFSETS, clue_panel_state
-from .item_details import DETAIL_TITLE, detail_close_visible, item_key, read_candidates
-from .settlement_board import crop_box, read_settlement_board
 
 if TYPE_CHECKING:
     from cv2.typing import MatLike
@@ -276,10 +274,9 @@ def confirmed_clue_facts(text: str, source: str) -> list[dict[str, Any]]:
 
 
 class ScreenReader:
-    def __init__(self, ocr: OcrMatcher, templates_path: Path = Path(__file__).with_name('assets') / 'glyphs',
-                 *, read_bankroll: bool = False, read_tiles: bool = True) -> None:
+    def __init__(self, ocr: OcrMatcher, templates_path: Path = Path(__file__).with_name('assets'),
+                 *, read_bankroll: bool = False) -> None:
         self.read_bankroll = read_bankroll
-        self.read_tiles = read_tiles
         self.ocr = ocr
         self.templates_path = templates_path
         self._line_cache = OrderedDict()
@@ -600,8 +597,6 @@ class ScreenReader:
             observation.update(
                 panel='ITEM_DETAILS',
                 seconds_left=amount(line(frame, AUCTION_CLOCK)),
-                board=read_board(frame, self.templates_path),
-                item_detail=read_candidates(frame, lambda rect: line(frame, rect), amount, CANONICAL_CATEGORIES),
             )
             self._read_reference(frame, observation)
             return observation
@@ -715,10 +710,6 @@ class ScreenReader:
                 point = self.settlement_next_point(frame)
             observation['next'] = point is not None
             observation['settlement_next_point'] = point
-            if (point and len(others) == 3 and all(n is None for n in others.values())
-                    and all(np.count_nonzero(frame[790:827, x:x + 119].max(axis=2) > 80) < 8
-                            for x in (431, 572, 713))):
-                observation['revealed_cells_while_animating'] = read_settlement_board(crop_box(frame))['occupied_cells']
             return observation
 
         return None
@@ -892,18 +883,6 @@ class ScreenReader:
             'confirm': (buttons.get('确定') or buttons.get('确认')) if final_rejection_message(msg) and len(buttons)==1 else None,
         }
 
-    def can_inspect_item(self, rgb: MatLike, phase: str, round_id: int,
-                         target: tuple[int, int, int, int, str]) -> bool:
-        frame = normalized_frame(rgb)
-        if (modal_ribbon(frame) or detail_close_visible(frame) or self._read_interrupt(frame)
-                or PHASES.get(self.line(frame, (1025, 69, 1202, 115))) != phase):
-            return False
-        match = re.search(r'第\s*([1-4])\s*回合', self.line(frame, (699, 69, 890, 115)))
-        if not match or int(match[1]) != round_id or (amount(self.line(frame, AUCTION_CLOCK)) or 0) < 8:
-            return False
-        board = read_board(frame, self.templates_path)
-        return any(item['kind'] == 'outline' and item_key(item) == target for item in board['items'])
-
     def _read_auction(self, frame: MatLike, observation: dict[str, Any], *,
                       payment_recheck: bool | int | str | tuple[int, int | None] = False) -> None:
         line = self.line
@@ -924,8 +903,6 @@ class ScreenReader:
         if not payment_recheck or payment_recheck == 'early':
             self._read_reference(frame, observation)
         if not payment_recheck:
-            if self.read_tiles:
-                observation['board'] = read_board(frame, self.templates_path)
             if phase in {'CLUE_PURCHASE', 'PUBLIC_CLUE'}:
                 observation['continue_button'] = self._active_text(frame, (1597, 1005, 1712, 1050), '继续')
             rect = {'CLUE_AUCTION': (1390, 1005, 1582, 1055), 'EARLY_STAGE': (1390, 1005, 1582, 1055),
@@ -1238,7 +1215,7 @@ class ScreenReader:
 
     def _read_loot(self, frame: MatLike) -> list[dict[str, Any]]:
         """沿用贝果在格子左上角比对角标的做法，忽略藏品插画和背景品质色。"""
-        badges = templates(self.templates_path.parent / 'loot-badges')
+        badges = templates(self.templates_path / 'loot-badges')
         items = []
         for row, y in enumerate((483, 630), 1):
             for col, x in enumerate((524, 655, 786, 917, 1048, 1179, 1310), 1):
@@ -1276,7 +1253,7 @@ class ScreenReader:
         return [stat for src, text in records for stat in confirmed_clue_facts(text, src)]
 
     def _read_table(self, frame: MatLike) -> list[dict[str, Any]]:
-        icons = templates(self.templates_path.parent / 'table-glyphs')
+        icons = templates(self.templates_path / 'table-glyphs')
         if len(icons) < 2:
             return []
         facts = []

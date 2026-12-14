@@ -75,7 +75,7 @@ def test_card_reader_tolerates_only_a_trailing_stop_and_rereads_card():
 
 
 def test_clear_bidding_ui_retains_interrupt_and_relevant_payment_checks():
-    reader = ScreenReader(Mock(), None, read_tiles=False)
+    reader = ScreenReader(Mock())
     frame = np.zeros((1112, 1922, 3), dtype=np.uint8)
     for x1, y1, x2, y2 in [(699, 69, 890, 115), (1562, 62, 1707, 100), (1300, 194, 1742, 239),
                            (1390, 1005, 1582, 1055), (890, 1020, 1010, 1069)]:
