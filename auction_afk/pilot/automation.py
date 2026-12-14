@@ -123,7 +123,6 @@ class EarlyRequest:
     fee: int
     balance: int
     spent: int
-    covered_trial: bool = False
     attempt: int = 1
     opened_at: float = 0.0
     submitted_at: float | None = None
@@ -958,8 +957,7 @@ class AuctionCycle:
                     and balance is not None and 0 < value and value + opening_price <= balance and spent is not None
                     and early.get('available') and early.get('fee') == value and 'EARLY_AUCTION' in snap.get('allowed_actions', [])
                     and early_fee_ceiling(snap) is not None):
-                opening = EarlyRequest(match_id, round_id, phase, value, balance, spent,
-                                       covered_trial=early.get('covered_trial') is True)
+                opening = EarlyRequest(match_id, round_id, phase, value, balance, spent)
                 return click('发起提前竞拍', (989, 1047), value, opening.attempt, early_request=opening)
         if action in {'BUY_CLUE', 'BID_CLUE'}:
             if action not in snap.get('allowed_actions', []) or type(round_id) is not int:
@@ -1076,15 +1074,15 @@ class AuctionCycle:
                 'source': 'submitted_and_verified_wallet_spend'}
 
     def item_to_inspect(self, snapshot: dict[str, Any]) -> dict[str, Any] | None:
-        index, _ = price_index()
+        index = price_index()
         candidates = []
         for item in (snapshot.get('board') or {}).get('items', []):
             if (item['kind'] != 'outline' or item['quality'] not in ('S', 'Z')
                     or item.get('detail_prices') or item_key(item) in self.inspected_items):
                 continue
             entry = index.get((item['category'], item['quality'], tuple(sorted((item['width'], item['height'])))))
-            if entry is not None and entry[2] > entry[0]:
-                candidates.append((entry[2] - entry[0], item))
+            if entry is not None and entry[1] > entry[0]:
+                candidates.append((entry[1] - entry[0], item))
         return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else None
 
     def sent(self, command: Command, now: float) -> None:
