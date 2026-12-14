@@ -14,20 +14,18 @@ from auction_afk.pilot.settings import DEFAULTS, LIMITS, config_for, save_settin
 class PaidPolicyTests(unittest.TestCase):
     def setUp(self):
         self.cycle = AuctionCycle(DEFAULTS)
-        self.early = {'available': True, 'fee': 30_000, 'starting_bid': 80_000, 'covered_trial': True}
+        self.early = {'available': True, 'fee': 30_000, 'starting_bid': 80_000}
         self.snap = {'match_id': 'm', 'request_id': 'rq', 'phase': 'PUBLIC_CLUE', 'round': 2,
                      'early_final': False, 'balance': 500_000, 'spent_this_match': 2_000, 'ui_spent': 2_000,
                      'ui_reference': {'low': 200_000, 'high': 9_000_000}, 'local_valuation': None,
-                     'confirmed_clues': [], 'early_auction': self.early, 'limits': dict(LIMITS),
+                     'confirmed_clues': [parse_stat('所有藏品的总价值为400,000。', 'personal')],
+                     'early_auction': self.early, 'limits': dict(LIMITS), 'remaining_purchases': 0,
                      'allowed_actions': ['WAIT'], 'seconds_left': 20, 'valuation_source': 'screen', 'valuation_ratio': 8}
 
-    def test_trial_requires_lower_bound_not_wide_upper_bound(self):
+    def test_early_bid_respects_balance_fee_and_round(self):
         MatchMemory._allow(self.snap)
         action = local_advice(self.snap)
         self.assertEqual((action['action'], action['amount']), ('EARLY_AUCTION', 30_000))
-        self.snap['ui_reference']['low'] = 100_000
-        self.assertIsNone(early_fee_ceiling(self.snap))
-        self.snap['ui_reference']['low'] = 200_000
         for change in ({'round': 1}, {'early_final': True}, {'leading_clue': 2}, {'balance': 100_000},
                        {'limits': dict(LIMITS, max_early_fee=5_000)}, {'limits': dict(LIMITS, max_final_bid=70_000)}):
             self.assertIsNone(early_fee_ceiling(self.snap | change))
@@ -90,8 +88,7 @@ class PaidPolicyTests(unittest.TestCase):
         self.assertIsNone(self.cycle.observe_early_debit(dict(paid, ui_spent=33_600, balance=4_496_794), 'm'))
 
     def test_regular_mode_requires_private_value(self):
-        self.early['covered_trial'] = False
-        self.assertIsNone(early_fee_ceiling(self.snap))
+        self.assertIsNone(early_fee_ceiling(self.snap | {'confirmed_clues': []}))
         self.snap['confirmed_clues'] = [parse_stat('所有藏品的总价值为400,000。', 'public')]
         self.assertIsNone(early_fee_ceiling(self.snap))
         self.snap['confirmed_clues'][0]['source'] = 'personal'
@@ -108,7 +105,7 @@ class PaidPolicyTests(unittest.TestCase):
                 self.assertEqual(command.name, '发起提前竞拍')
                 self.assertEqual(command.early_request.fee, 30_000)
 
-    def test_early_payment_consumes_trial_before_uncertain_os_result(self):
+    def test_early_payment_does_not_repeat_after_uncertain_os_result(self):
         MatchMemory._allow(self.snap)
         proposal = self.cycle.command(self.snap, self.snap, local_advice(self.snap), now=1)
         self.assertEqual(proposal.name, '发起提前竞拍')
@@ -121,14 +118,20 @@ class PaidPolicyTests(unittest.TestCase):
         reader = Mock()
         reader.read_early_confirm.return_value = dialog
         with TemporaryDirectory() as d, patch('auction_afk.pilot.app.auction_log'):
-            host = SimpleNamespace(settings={'automatic': True, 'early_covered_trial': True}, reader=reader,
+            host = SimpleNamespace(settings={'automatic': True}, reader=reader,
                         cycle=self.cycle, data_dir=Path(d), journal=Mock(), game_is_foreground=lambda: True,
                         ctx=SimpleNamespace(controller=controller, run_context=SimpleNamespace(is_context_running=True)))
-            save_setting(Path(d)/'settings.yml', 'early_covered_trial', True)
             AuctionAdvisorApp.send_command(host, confirm, self.snap)
             AuctionAdvisorApp.send_command(host, confirm, self.snap)
             controller.click.assert_called_once()
-            self.assertFalse(config_for(Path(d))['early_covered_trial'])
+
+    def test_retired_settings_cannot_silently_change_bidding(self):
+        for key, value in [('predictor_review', True), ('early_covered_trial', True),
+                           ('valuation_source', 'hybrid'), ('final_bid_strategy', 'dynamic_rl')]:
+            with self.subTest(key=key), TemporaryDirectory() as d:
+                save_setting(Path(d) / 'settings.yml', key, value)
+                with self.assertRaises(ValueError):
+                    config_for(Path(d))
 
     def test_purchase_waits_for_lower_quota_even_if_another_card_changes(self):
         cards = [dict(slot=i, description='有价值的线索', price=1_000, available=True, clue_cap=1_000) for i in (1, 2)]

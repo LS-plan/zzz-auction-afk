@@ -288,9 +288,8 @@ class SubmissionGuardTests(unittest.TestCase):
         self.snapshot.update(venue_conflict=False, venue='新贵场')
         self.assertIsNone(self.prepare())
         self.snapshot['venue'] = '大众场'
-        for mode in ['one_shot', 'dynamic_rl']:
-            self.cycle.final_bid_strategy = mode
-            self.assertIsNone(self.prepare())
+        self.cycle.final_bid_strategy = 'one_shot'
+        self.assertIsNone(self.prepare())
         self.cycle.final_bid_strategy = 'gradual'
         self.cycle.lie_flat = True
         self.assertIsNone(self.prepare())

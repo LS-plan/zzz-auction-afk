@@ -26,10 +26,8 @@ from .clue_results import EN_TEXT as CLUE_RESULT_EN_TEXT
 from .clue_results import ClueResultTracker
 from .cursor import release_hover, session_active
 from .role_clues import reward_from_receipt
-from .predictor_link import PredictorLink
 from .release_predictor import start_in_background
 from .entry import EnterAuctionEvent
-from .hybrid_policy import hybrid_assessment
 from .host_recovery import HostRecovery
 from .item_artwork import ItemArtworkIndex
 from .item_details import resolve_item
@@ -183,7 +181,6 @@ class AuctionAdvisorApp(ZApplication):
         self.training_repeats = 0
         self.memory: MatchMemory = MatchMemory()
         self.reader: ScreenReader | None = None
-        self.predictor_link = PredictorLink(predictor_dir)
         self.sidecar_startup = None
         self.active_signature: str | None = None
         self.status_text: str = ''
@@ -261,7 +258,9 @@ class AuctionAdvisorApp(ZApplication):
         self.bankroll_data_count = None
         try:
             self.settings = config_for(self.data_dir)
-        except (ValueError, OSError, yaml.YAMLError):
+        except ValueError as exc:
+            return self.round_fail(f'领拍助手配置无效，{exc}')
+        except (OSError, yaml.YAMLError):
             return self.round_fail('领拍助手配置无法读取')
         if self.sidecar_startup is not None:
             self.sidecar_startup.set()
@@ -436,7 +435,6 @@ class AuctionAdvisorApp(ZApplication):
         if early:
             if self.settings['allow_early'] and starting_bid is not None:
                 early['starting_bid'] = starting_bid
-                early['covered_trial'] = self.settings['early_covered_trial']
             if self.cycle and self.cycle.early_disabled_match == self.memory.match_id:
                 early['available'] = False
         safe_limits = self.settings['limits']
@@ -482,9 +480,6 @@ class AuctionAdvisorApp(ZApplication):
                 and not self.cycle.can_offer_clue(raw, snapshot['match_id'], snapshot['round'])):
             choice = dict(choice, action='WAIT', amount=None, clue_slot=None, max_amount=None,
                           reason='等待上一笔线索报价的领先或被反超回执。')
-        if (self.settings['predictor_review'] and not self.settings['venue_predictor']
-                and not public_hud_final(snapshot) and choice.get('action') == 'BID_FINAL'):
-            choice = self.predictor_link.review(snapshot, choice)
         if not self.settings['allow_early'] and choice.get('action') == 'EARLY_AUCTION':
             choice = dict(choice, action='WAIT', amount=None, reason='未启用付费抢拍')
         self.hud_action_text = concise_hud_action(snapshot, choice)
@@ -593,23 +588,6 @@ class AuctionAdvisorApp(ZApplication):
             label = '参与限价' if prediction['status'] == 'active' else '观察'
             self.overlay_estimate = OverlayEstimate(None, prediction['predicted_value'], None,
                                                    f"{prediction['venue']}预测 · {label}")
-        elif (snapshot.get('valuation_source') == 'hybrid' or snapshot.get('decision_mode') == 'hybrid_rl') and (assessed := hybrid_assessment(snapshot)):
-            catalog = snapshot.get('independent_valuation') or {}
-            ui_ref = snapshot.get('ui_reference') or {}
-            pred = assessed['predicted_value']
-            if assessed['exact_override']:
-                low, high, label = pred, pred, '混合模型'
-            else:
-                low = catalog.get('low') if isinstance(catalog.get('low'), int) else (
-                    ui_ref.get('low') if isinstance(ui_ref.get('low'), int) else pred
-                )
-                high = catalog.get('catalog_maximum') if isinstance(catalog.get('catalog_maximum'), int) else (
-                    catalog.get('high') if isinstance(catalog.get('high'), int) else (
-                        ui_ref.get('high') if isinstance(ui_ref.get('high'), int) else None
-                    )
-                )
-                label = '混合模型'
-            self.overlay_estimate = OverlayEstimate(low, pred, high, label)
         elif selected := snapshot.get('bid_valuation'):
             basis = selected['basis']
             if basis == CATALOG_BID_BASIS:
@@ -1188,16 +1166,6 @@ class AuctionAdvisorApp(ZApplication):
         reserved = bool(command.spend_once or draft or command.early_request or verified_reward
                         or command.name in (*SETTLEMENT_ACTIONS, *LOOT_ACTIONS)
                         or command.name in {'匹配', '准备','关闭已有线索'} or command.token[2] in {'INTERRUPT','FINAL_BID_TOO_LOW'})
-        if command.early_dialog and command.early_dialog[0] == 'confirm' and self.cycle.pending_early:
-            if self.cycle.pending_early.covered_trial:
-                if not self.settings['early_covered_trial']:
-                    return
-                try:
-                    save_setting(self.data_dir / 'settings.yml', 'early_covered_trial', False)
-                except (OSError, ValueError, yaml.YAMLError):
-                    self.cycle.abandon_early(command.token[0], '未能保存单次试抢的消耗状态，取消付款。')
-                    return
-                self.settings['early_covered_trial'] = False
         # A foreground OneDragon false return precedes dispatch. Background false can
         # also mean that mouse-down was sent before an error, so reserve it conservatively.
         known_foreground_bid = ((command.final_bid is not None or command.name == '竞价线索')

@@ -102,7 +102,6 @@ class AuctionSettingInterface(VerticalScrollInterface):
         number(guard, 'min_profit', '目标净收益', '从可出价预算中预留的收益金额。', 2000000000)
         number(guard, 'max_total_loss', '累计净亏损止损', '完成本局后检查，达到限制即停止。0 表示关闭。', 2000000000)
         toggle(guard, 'allow_early', '允许付费提前抢拍', '第2、3回合按私密信息优势评估；菲欧妮第4回合也会评估额外线索价值。')
-        toggle(guard, 'early_covered_trial', '一次限额试抢', '同时开启抢拍后，界面估值下限覆盖起拍、费用和预留时试抢一次；确认付款前关闭此开关。')
         number(guard, 'max_early_fee', '单局抢拍费上限', '每局最多确认一次。', 10_000_000)
         number(guard, 'public_opening_reserve', '大众场抢拍报价预留', '本机终拍开盘曾显示80,000，取同场已见较高报价预留。填0关闭大众场抢拍。', 100_000_000)
         for venue, fee in ENTRY_FEES.items():
@@ -115,7 +114,6 @@ class AuctionSettingInterface(VerticalScrollInterface):
             guard.addSettingCard(reserve)
         toggle(guard, 'venue_predictor', '分场训练与预测', '三场分别学习。观察中或已通过验证的分场估值都可能进一步收紧报价。')
         toggle(guard, 'independent_hud', '独立预测器悬浮窗', '综合估值开启此项时，缺少同一局的有效预测将暂停终拍出价和备价。')
-        toggle(guard, 'predictor_review', '旧版新贵场实时服务', '关闭「分场训练与预测」后生效。使用已激活的本机 Secrtect HTTP 服务。')
         return column
 
     def _save_mapped(self, key, index, value):
