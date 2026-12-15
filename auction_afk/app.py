@@ -1290,7 +1290,7 @@ class AuctionAfkApp(ZApplication):
             self.nav_non_world_streak = 0
             self.nav_esc_steps = 0
             self._log_sync(f"检测到当前位于 {current_screen}，打开快捷手册（作战 -> 迷宫诡域）", force=True)
-            click_res = self.round_by_click_area("大世界", "快捷手册")
+            click_res = self.round_by_find_and_click_area(self.last_screenshot, "大世界", "快捷手册")
             if not click_res.is_success:
                 smart_tap_key(
                     self.ctx,
