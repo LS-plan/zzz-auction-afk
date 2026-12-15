@@ -561,6 +561,7 @@ def test_item4_sequential_buy_clue_then_early_auction_in_clue_buy() -> None:
         enable_asset_guard=True,
         enable_ref_floor_boost=True,
         match_wait_seconds=5.0,
+        enable_early_auction_rush=True,
     )
     assert inst_rush_after_buy.command == CommandType.TRIGGER_EARLY_AUCTION
     assert inst_rush_after_buy.target_area == "局内-提前竞拍按钮"
@@ -652,6 +653,7 @@ def test_item4_early_auction_in_clue_auction_and_clue_wait() -> None:
         enable_asset_guard=True,
         enable_ref_floor_boost=True,
         match_wait_seconds=5.0,
+        enable_early_auction_rush=True,
     )
     assert inst_rush_after_lead.command == CommandType.TRIGGER_EARLY_AUCTION
 
@@ -676,6 +678,7 @@ def test_item4_early_auction_in_clue_auction_and_clue_wait() -> None:
         enable_asset_guard=True,
         enable_ref_floor_boost=True,
         match_wait_seconds=5.0,
+        enable_early_auction_rush=True,
     )
     assert inst_wait_rush.command == CommandType.TRIGGER_EARLY_AUCTION
 

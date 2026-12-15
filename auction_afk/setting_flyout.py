@@ -19,6 +19,7 @@ from .config import (
     AuctionStrategyEnum,
     PredictorRiskProfileEnum,
     PreferredAgentEnum,
+    ProfitNotifyModeEnum,
     TargetMatchCountEnum,
 )
 
@@ -90,6 +91,15 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         )
         layout.addWidget(self.target_matches_opt)
 
+        self.profit_notify_opt = ComboBoxSettingCard(
+            icon="",
+            title="收益战报推送",
+            content="复用一条龙通知渠道推送盈亏",
+            options_enum=ProfitNotifyModeEnum,
+            margins=self.card_margins,
+        )
+        layout.addWidget(self.profit_notify_opt)
+
         self.clue_buy_ai_opt = SwitchSettingCard(
             icon="",
             title="线索购买 AI",
@@ -105,6 +115,14 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
             margins=self.card_margins,
         )
         layout.addWidget(self.clue_auction_ai_opt)
+
+        self.early_auction_rush_opt = SwitchSettingCard(
+            icon="",
+            title="允许自动提前抢拍",
+            content="默认关闭，防挂机高额抢拍费",
+            margins=self.card_margins,
+        )
+        layout.addWidget(self.early_auction_rush_opt)
 
         self.public_bid_cap_opt = SpinBoxSettingCard(
             icon="",
@@ -165,8 +183,10 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
             self.agent_opt,
             self.risk_opt,
             self.target_matches_opt,
+            self.profit_notify_opt,
             self.clue_buy_ai_opt,
             self.clue_auction_ai_opt,
+            self.early_auction_rush_opt,
             self.public_bid_cap_opt,
             self.ref_floor_boost_opt,
             self.auto_enter_opt,
@@ -197,9 +217,15 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.target_matches_opt.init_with_adapter(
             get_prop_adapter(config, "target_matches")
         )
+        self.profit_notify_opt.init_with_adapter(
+            get_prop_adapter(config, "profit_notify_interval")
+        )
         self.clue_buy_ai_opt.init_with_adapter(get_prop_adapter(config, "enable_clue_buy_ai"))
         self.clue_auction_ai_opt.init_with_adapter(
             get_prop_adapter(config, "enable_clue_auction_ai")
+        )
+        self.early_auction_rush_opt.init_with_adapter(
+            get_prop_adapter(config, "enable_early_auction_rush")
         )
         self.public_bid_cap_opt.init_with_adapter(
             get_prop_adapter(config, "public_bid_cap")

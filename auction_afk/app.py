@@ -25,6 +25,7 @@ from .state_parser import (
     DecisionStabilityGate,
     FinalBidSnapshot,
     FrameObservation,
+    SettlementSnapshot,
     detect_bought_clue_this_round,
     detect_lobby_equipped_agent,
     detect_phase_and_round,
@@ -58,6 +59,32 @@ if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
 
 StatsWriter = Callable[[str, str, bool, bool, int], None]
+
+STRATEGY_DISPLAY_NAMES: dict[str, str] = {
+    "predictor_smart_play": "预测器智能联动",
+    "public_snipe_20w": "大众场跟拍收手",
+    "pure_afk_dividend": "纯挂机吃分红",
+    "smart_floor_arbitrage": "智能保底捡漏",
+    "nicole_pressure_310w": "富豪场妮可压分",
+}
+
+
+def _format_wan(value: int, *, signed: bool = False) -> str:
+    """将金额格式化为易读中文万位表示（如 269.7万 / +32.5万 / -15.3万）。"""
+    sign = ("+" if value >= 0 else "-") if signed else ("-" if value < 0 else "")
+    abs_val = abs(int(value))
+    if abs_val >= 10_000:
+        return f"{sign}{abs_val / 10_000.0:.1f}万"
+    return f"{sign}{abs_val:,}"
+
+
+def _format_millions(value: int, *, signed: bool = False) -> str:
+    """将持币余额格式化为 M/万 缩写（如 4.45M / +1.18M）。"""
+    sign = ("+" if value >= 0 else "-") if signed else ("-" if value < 0 else "")
+    abs_val = abs(int(value))
+    if abs_val >= 1_000_000:
+        return f"{sign}{abs_val / 1_000_000.0:.2f}M"
+    return _format_wan(value, signed=signed)
 
 
 class AuctionAfkApp(ZApplication):
@@ -136,6 +163,21 @@ class AuctionAfkApp(ZApplication):
         self._idle_skip_streak: int = 0
         self._bridge = PredictorBridgeClient(base_url=config.predictor_url)
 
+        # 会期收益统计（用于原生收益战报推送与结束摘要）
+        self.session_start_coins: int | None = None
+        self.session_latest_coins: int | None = None
+        self.session_won_matches: int = 0
+        self.session_dividend_matches: int = 0
+        self.session_net_delta: int = 0
+        self.session_best_delta: int = 0
+        self.session_worst_delta: int = 0
+        self._session_delta_recorded: bool = False
+        self.session_started_at: float = time.monotonic()
+
+        # 实盘鲁棒性一次性标志
+        self._resolution_warned: bool = False
+        self._first_match_warmed: bool = False
+
     def _reset_match_state(self) -> None:
         """新开一局或退回大厅时清理单局状态，避免跨局串数据。"""
         if self._match_dirty:
@@ -177,6 +219,132 @@ class AuctionAfkApp(ZApplication):
             log.info(f"[拍卖挂机] {msg}")
             self._last_hud_msg = msg
             self._last_hud_log_ts = now
+
+    def _check_resolution_once(self) -> None:
+        """首次捕获有效截屏时校验 16:9 宽高比，偏离超过 3% 时仅告警一次。"""
+        if self._resolution_warned:
+            return
+        img = self.last_screenshot
+        if img is None or getattr(img, "size", 0) == 0:
+            return
+        h, w = img.shape[:2]
+        if h <= 0 or w <= 0:
+            return
+        self._resolution_warned = True
+        if abs((w / float(h)) - (16.0 / 9.0)) > 0.03:
+            log.warning(
+                f"[拍卖挂机] 检测到当前窗口分辨率 {w}x{h} 非 16:9，"
+                "建议切至 1920×1080 窗口模式以确保 OCR/点击坐标准确"
+            )
+
+    def _warmup_bridge_before_first_match(self, *, phase: str) -> None:
+        """首局开局前向预测器发送一次非阻塞预热心跳，避免第1局 R1 冷启动卡顿。"""
+        if self._first_match_warmed or not self.config.enable_predictor_bridge:
+            return
+        self._first_match_warmed = True
+        log.info(f"[拍卖挂机][预测器] 首局开局预热（阶段={phase}）：向本地预测器发送预热心跳")
+        self._bridge.warmup(
+            {
+                "source": "onedragon_auction_afk",
+                "phase": phase,
+                "round_num": 0,
+                "arena": self.config.effective_arena,
+                "agent_id": self._effective_agent_id(),
+                "plugin_match_seq": self._match_seq,
+                "lobby_balance": self.session_latest_coins,
+            },
+            screen_rgb=self.last_screenshot,
+        )
+
+    def _format_profit_report(
+        self,
+        *,
+        last_settlement: SettlementSnapshot | None = None,
+    ) -> str:
+        """生成清晰可读的中文收益战报正文。"""
+        arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, self.config.effective_arena)
+        strategy_cn = STRATEGY_DISPLAY_NAMES.get(self.config.strategy, self.config.strategy)
+        lines = [
+            f"【拍卖大亨收益战报】{arena_cn} · {strategy_cn}",
+            (
+                f"已完成：{self.completed_matches} 局"
+                f"（获拍 {self.session_won_matches} 局 / 分红 {self.session_dividend_matches} 局）"
+            ),
+        ]
+        if last_settlement is not None:
+            lines.append(
+                f"本局实值：{_format_wan(last_settlement.actual_value)} | "
+                f"本局盈亏：{_format_wan(last_settlement.net_delta, signed=True)}"
+            )
+        lines.append(
+            f"累计净盈亏：{_format_wan(self.session_net_delta, signed=True)}"
+            f"（最高 {_format_wan(self.session_best_delta, signed=True)} / "
+            f"最低 {_format_wan(self.session_worst_delta, signed=True)}）"
+        )
+        if self.session_start_coins is not None and self.session_latest_coins is not None:
+            coin_diff = self.session_latest_coins - self.session_start_coins
+            lines.append(
+                f"持有硬币：{_format_millions(self.session_start_coins)} → "
+                f"{_format_millions(self.session_latest_coins)}"
+                f"（净变动 {_format_millions(coin_diff, signed=True)}）"
+            )
+        elif self.session_latest_coins is not None:
+            lines.append(f"持有硬币：{_format_millions(self.session_latest_coins)}")
+        return "\n".join(lines)
+
+    def _format_compact_profit_summary(self) -> str:
+        """生成紧凑单行收益摘要（拼入 finish_all 状态文本，供 @node_notify detail 携带）。"""
+        parts = [
+            f"已完成 {self.completed_matches} 局",
+            f"获拍 {self.session_won_matches} / 分红 {self.session_dividend_matches}",
+            f"净盈亏 {_format_wan(self.session_net_delta, signed=True)}",
+        ]
+        if self.session_start_coins is not None and self.session_latest_coins is not None:
+            coin_diff = self.session_latest_coins - self.session_start_coins
+            parts.append(
+                f"硬币 {_format_millions(self.session_start_coins)}→"
+                f"{_format_millions(self.session_latest_coins)}"
+                f"({_format_millions(coin_diff, signed=True)})"
+            )
+        return " | ".join(parts)
+
+    def _push_profit_notify(
+        self,
+        *,
+        trigger: str,
+        last_settlement: SettlementSnapshot | None = None,
+    ) -> bool:
+        """通过 OneDragon 原生 push_service 推送会期收益战报；关闭或不可用时静默跳过。"""
+        interval = int(getattr(self.config, "profit_notify_interval", 5))
+        if interval < 0:
+            return False
+        if trigger == "interval":
+            if interval <= 0 or self.completed_matches <= 0 or (self.completed_matches % interval) != 0:
+                return False
+
+        notify_config = getattr(self.ctx, "notify_config", None)
+        if not bool(getattr(notify_config, "enable_notify", False)):
+            return False
+
+        push_service = getattr(self.ctx, "push_service", None)
+        if push_service is None or not callable(getattr(push_service, "push_async", None)):
+            return False
+
+        push_cfg = getattr(push_service, "push_config", None)
+        send_img = bool(getattr(push_cfg, "send_image", False))
+        title = str(getattr(notify_config, "title", None) or "拍卖大亨收益战报")
+        content = self._format_profit_report(last_settlement=last_settlement)
+
+        try:
+            push_service.push_async(
+                title=title,
+                content=content,
+                image=self.last_screenshot if send_img else None,
+            )
+            return True
+        except Exception as exc:
+            log.warning(f"[拍卖挂机][通知] 推送收益战报失败（已忽略）: {exc}")
+            return False
 
     def _ocr_single_line(self, rect_1080: tuple[int, int, int, int]) -> str:
         """优先调用一条龙单行极速 OCR（run_ocr_single_line strict_one_line=True），低版本自动降级。"""
@@ -506,6 +674,7 @@ class AuctionAfkApp(ZApplication):
 
     def _observe_frame(self, *, request_decision: bool = False) -> FrameObservation:
         """感知层：整帧/分区 OCR + 绿勾与按钮亮暗检测 + 12×10 快扫 + 预测器双向联动。"""
+        self._check_resolution_once()
         full_texts, ocr_map = self._ocr_roi(None)
         self._last_ocr_map = ocr_map
         self._last_full_texts = full_texts
@@ -515,6 +684,10 @@ class AuctionAfkApp(ZApplication):
             self.in_match = False
             self._active_round = 0
             coins = extract_lobby_coins(full_texts)
+            if coins is not None and coins > 0:
+                if self.session_start_coins is None:
+                    self.session_start_coins = coins
+                self.session_latest_coins = coins
             equipped = detect_lobby_equipped_agent(full_texts)
             diag_parts = []
             if coins is not None:
@@ -942,6 +1115,7 @@ class AuctionAfkApp(ZApplication):
             self._log_sync("检测到黑屏或窗口已最小化，请保持游戏非最小化")
             return self.round_wait(status="等待有效游戏画面", wait=1.5)
 
+        self._check_resolution_once()
         obs = self._observe_frame()
         overlay_res = self._handle_in_match_overlay(obs)
         if overlay_res is not None:
@@ -1246,6 +1420,7 @@ class AuctionAfkApp(ZApplication):
         if self._effective_agent_id() == "yeshunguang" and "品类揭示" in joined:
             self._click_ocr_or_area(("确认选择", "确定", "确认"), reuse_ocr_map=self._last_ocr_map, press_time=0.20)
             self.agent_switch_done = True
+            self._warmup_bridge_before_first_match(phase="CHAR_SELECT")
             return self.round_wait(status="已是叶瞬光（品类揭示），直接确认", wait=1.0)
 
         inst = plan_next_instruction(
@@ -1268,6 +1443,7 @@ class AuctionAfkApp(ZApplication):
             press_time=0.20,
         )
         self.agent_switch_attempts += 1
+        self._warmup_bridge_before_first_match(phase="CHAR_SELECT")
         return self.round_wait(status="已确认代理人等待返回大厅校验", wait=1.4)
 
     # ------------------------------------------------------------------
@@ -1280,6 +1456,7 @@ class AuctionAfkApp(ZApplication):
         obs = self._observe_frame()
 
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
+            self._warmup_bridge_before_first_match(phase="CLUE_BUY")
             self._log_sync("全员准备完毕，已进入第1回合线索购买", force=True)
             return self.round_success(status="进入线索购买")
         if obs.phase in ("CLUE_WAIT", "CLUE_AUCTION", "FINAL_BID", "SETTLEMENT", "REWARD_SELECT"):
@@ -1324,6 +1501,7 @@ class AuctionAfkApp(ZApplication):
                 if ok:
                     if inst.target_text == "准备":
                         self.match_ready_clicked = True
+                        self._warmup_bridge_before_first_match(phase="MATCH_POPUP")
                     else:
                         self.match_click_ts = 0.0
                         self.match_ready_clicked = False
@@ -1395,6 +1573,20 @@ class AuctionAfkApp(ZApplication):
             (obs.round_num > 0 and obs.round_num in self.clue_skipped_rounds)
             or (time.monotonic() - self.last_clue_skip_ts < 2.8)
         )
+        if want_decision and not already_bought and not already_skipped and not obs.player1_ready:
+            dec_ready = isinstance(obs.predictor_decision, dict) and bool(obs.predictor_decision.get("ready"))
+            if (
+                not dec_ready
+                and (self._bridge.last_busy or self._bridge.last_status in ("busy", "timeout", "not_ready"))
+                and (obs.countdown_sec is None or obs.countdown_sec >= 2)
+            ):
+                self._decision_gate.clear_pending()
+                self._log_sync(
+                    f"第{obs.round_num or '?'}回合预测器繁忙/未就绪({self._bridge.last_status})，"
+                    "0.35s 后快速重试（不跳过本轮线索）"
+                )
+                return self.round_wait(status="等待预测器线索决策重试", wait=0.35)
+
         inst = plan_next_instruction(
             obs=obs,
             strategy=self.config.strategy,
@@ -1406,6 +1598,7 @@ class AuctionAfkApp(ZApplication):
             match_wait_seconds=5.0,
             clue_already_skipped=already_skipped,
             enable_clue_buy_ai=self.config.enable_clue_buy_ai,
+            enable_early_auction_rush=bool(getattr(self.config, "enable_early_auction_rush", False)),
             clue_already_bought=already_bought,
         )
 
@@ -1495,7 +1688,10 @@ class AuctionAfkApp(ZApplication):
         self._decision_gate.clear_pending()
         self._log_sync(f"{inst.reason} | ref_min={obs.ref_min:,}")
         wait_status = "等待其他玩家确认中" if obs.player1_ready else "线索购买已就绪等待"
-        return self.round_wait(status=wait_status, wait=1.0)
+        return self.round_wait(
+            status=wait_status,
+            wait=inst.wait_seconds if inst.wait_seconds > 0 else 1.0,
+        )
 
     # ------------------------------------------------------------------
     # 节点 7：公共线索等待（检测左侧 1P 头像绿勾；未打勾且「继续」可点时先让预测器读完再点继续）
@@ -1508,6 +1704,7 @@ class AuctionAfkApp(ZApplication):
         want_early_decision = (
             self.config.strategy == "predictor_smart_play"
             and self.config.enable_predictor_bridge
+            and bool(getattr(self.config, "enable_early_auction_rush", False))
             and not self.early_bid_triggered
             and self._active_round >= 2
         )
@@ -1534,6 +1731,7 @@ class AuctionAfkApp(ZApplication):
                 enable_asset_guard=self.config.enable_asset_guard,
                 enable_ref_floor_boost=self.config.enable_ref_floor_boost,
                 match_wait_seconds=5.0,
+                enable_early_auction_rush=bool(getattr(self.config, "enable_early_auction_rush", False)),
             )
             if inst_wait.command == CommandType.TRIGGER_EARLY_AUCTION:
                 return self._execute_early_auction(obs, inst_wait)
@@ -1608,6 +1806,18 @@ class AuctionAfkApp(ZApplication):
         if obs.phase != "CLUE_AUCTION":
             return self.round_success(status="回到检测")
 
+        if want_decision:
+            dec_ready = isinstance(obs.predictor_decision, dict) and bool(obs.predictor_decision.get("ready"))
+            if not dec_ready and (
+                self._bridge.last_busy or self._bridge.last_status in ("busy", "timeout", "not_ready")
+            ):
+                self._decision_gate.clear_pending()
+                self._log_sync(
+                    f"第{obs.round_num or '?'}回合预测器繁忙/未就绪({self._bridge.last_status})，"
+                    "0.35s 后快速重试线索抢拍"
+                )
+                return self.round_wait(status="等待预测器抢拍决策重试", wait=0.35)
+
         cooldown_rem = max(
             0.0,
             self.auction_cooldown_sec - (time.monotonic() - self.last_auction_bid_ts),
@@ -1623,6 +1833,7 @@ class AuctionAfkApp(ZApplication):
             match_wait_seconds=5.0,
             bid_cooldown_remaining=cooldown_rem,
             enable_clue_auction_ai=self.config.enable_clue_auction_ai,
+            enable_early_auction_rush=bool(getattr(self.config, "enable_early_auction_rush", False)),
         )
 
         if inst.command == CommandType.BID_CLUE_AUCTION:
@@ -1762,6 +1973,19 @@ class AuctionAfkApp(ZApplication):
             self.settlement_recorded_for_match = True
             self.completed_matches += 1
             if st is not None:
+                if st.won:
+                    self.session_won_matches += 1
+                if st.dividend_triggered:
+                    self.session_dividend_matches += 1
+                self.session_net_delta += int(st.net_delta)
+                if not self._session_delta_recorded:
+                    self.session_best_delta = int(st.net_delta)
+                    self.session_worst_delta = int(st.net_delta)
+                    self._session_delta_recorded = True
+                else:
+                    self.session_best_delta = max(self.session_best_delta, int(st.net_delta))
+                    self.session_worst_delta = min(self.session_worst_delta, int(st.net_delta))
+
                 self._log_sync(
                     f"第 {self.completed_matches} 局结算 | 获拍={st.won} | "
                     f"焉知非福分红={st.dividend_triggered} | 真值={st.actual_value:,} | "
@@ -1796,6 +2020,9 @@ class AuctionAfkApp(ZApplication):
                     )
                     # 给本地 predictor bridge 一点时间入库，避免刚结算就点下一步导致丢帧
                     time.sleep(1.0)
+                interval = int(getattr(self.config, "profit_notify_interval", 5))
+                if interval > 0 and self.completed_matches % interval == 0:
+                    self._push_profit_notify(trigger="interval", last_settlement=st)
 
         self._click_ocr_or_area(
             ("下一步", "返回大厅", "确认"),
@@ -1869,8 +2096,10 @@ class AuctionAfkApp(ZApplication):
     @node_from(from_name="大厅选场匹配", status="达到目标局数")
     @node_from(from_name="结算归档返回", status="达到目标局数")
     @node_from(from_name="战利品选物", status="达到目标局数")
-    @node_notify(when=NotifyTiming.CURRENT_DONE)
+    @node_notify(when=NotifyTiming.CURRENT_DONE, detail=True)
     @operation_node(name="任务完成")
     def finish_all(self) -> OperationRoundResult:
-        self._log_sync(f"已完成目标 {self.completed_matches} 局任务，自动结束", force=True)
-        return self.round_success(status=f"已完成 {self.completed_matches} 局")
+        self._push_profit_notify(trigger="finish")
+        summary = self._format_compact_profit_summary()
+        self._log_sync(f"已完成目标 {self.completed_matches} 局任务，自动结束 | {summary}", force=True)
+        return self.round_success(status=summary)

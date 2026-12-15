@@ -463,6 +463,17 @@ class PredictorBridgeClient:
                 self._record_connection_failure()
         return None
 
+    def warmup(
+        self,
+        payload: dict[str, Any],
+        *,
+        screen_rgb: np.ndarray | None = None,
+    ) -> None:
+        """首局开局前发送一次非阻塞预热心跳，促使预测器提前初始化视觉/求解管线。"""
+        req_payload = dict(payload)
+        req_payload["warmup"] = True
+        self.push_async(req_payload, screen_rgb=screen_rgb, force=True)
+
     def push_async(
         self,
         payload: dict[str, Any],

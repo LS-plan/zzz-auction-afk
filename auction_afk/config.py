@@ -47,6 +47,16 @@ class TargetMatchCountEnum(Enum):
     UNLIMITED = ConfigItem("无限挂机（手动停止）", 0)
 
 
+class ProfitNotifyModeEnum(Enum):
+    """收益战报推送频率。"""
+
+    EVERY_5 = ConfigItem("每 5 局汇总 + 结束通知（推荐）", 5)
+    EVERY_1 = ConfigItem("每局结算通知", 1)
+    EVERY_10 = ConfigItem("每 10 局汇总 + 结束通知", 10)
+    FINISH_ONLY = ConfigItem("仅任务完成时汇总通知", 0)
+    OFF = ConfigItem("关闭收益通知", -1)
+
+
 class PreferredAgentEnum(Enum):
     """选人阶段偏好代理人（覆盖全部 12 位正式代理人）。"""
 
@@ -107,6 +117,24 @@ class AuctionAfkConfig(ApplicationConfig):
     @target_matches.setter
     def target_matches(self, new_value: int) -> None:
         self.update("target_matches", int(new_value))
+
+    @property
+    def profit_notify_interval(self) -> int:
+        """收益战报推送间隔（1/5/10=每N局+结束，0=仅任务完成，-1=关闭）。"""
+        return int(self.get("profit_notify_interval", ProfitNotifyModeEnum.EVERY_5.value.value))
+
+    @profit_notify_interval.setter
+    def profit_notify_interval(self, new_value: int) -> None:
+        self.update("profit_notify_interval", int(new_value))
+
+    @property
+    def enable_early_auction_rush(self) -> bool:
+        """允许在 R2+ 阶段按预测器建议自动提前抢拍（默认关闭，避免挂机高额抢拍费亏损）。"""
+        return bool(self.get("enable_early_auction_rush", False))
+
+    @enable_early_auction_rush.setter
+    def enable_early_auction_rush(self, new_value: bool) -> None:
+        self.update("enable_early_auction_rush", bool(new_value))
 
     @property
     def preferred_agent(self) -> str:

@@ -950,8 +950,12 @@ def should_accept_match_popup(
 def _should_trigger_early_auction(
     obs: FrameObservation,
     strategy: str,
+    *,
+    enable_early_auction_rush: bool = False,
 ) -> tuple[bool, str]:
     """判断 R2+ 阶段预测器是否推荐触发「提前竞拍」（early_auction.action == 'rush'）。"""
+    if not enable_early_auction_rush:
+        return False, ""
     if strategy != "predictor_smart_play":
         return False, ""
     if obs.early_bid_triggered or obs.round_num < 2:
@@ -984,6 +988,7 @@ def plan_next_instruction(
     *,
     enable_clue_buy_ai: bool = True,
     enable_clue_auction_ai: bool = True,
+    enable_early_auction_rush: bool = False,
     clue_already_bought: bool = False,
     max_final_bid_cap: int = 0,
     agent_switch_done: bool = False,
@@ -1146,7 +1151,11 @@ def plan_next_instruction(
                 )
 
         # 顺序执行：本回合买完线索（或无需买线索）后，R2+ 检查预测器是否建议「提前竞拍」
-        want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+        want_rush, rush_reason = _should_trigger_early_auction(
+            obs,
+            strategy,
+            enable_early_auction_rush=enable_early_auction_rush,
+        )
         if want_rush:
             return ActionInstruction(
                 command=CommandType.TRIGGER_EARLY_AUCTION,
@@ -1232,7 +1241,11 @@ def plan_next_instruction(
                         reason=f"第{obs.round_num or '?'}回合线索抢拍{explore_tag}：{ca.get('reason', f'竞价卡位#{slot}')}",
                     )
                 # 卡位已结束/已领先/已获拍时，检查是否顺接提前竞拍
-                want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+                want_rush, rush_reason = _should_trigger_early_auction(
+                    obs,
+                    strategy,
+                    enable_early_auction_rush=enable_early_auction_rush,
+                )
                 if want_rush:
                     return ActionInstruction(
                         command=CommandType.TRIGGER_EARLY_AUCTION,
@@ -1249,7 +1262,11 @@ def plan_next_instruction(
                 )
 
             # 抢拍已领先或放弃加价后，R2+ 顺序检查是否触发提前竞拍
-            want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+            want_rush, rush_reason = _should_trigger_early_auction(
+                obs,
+                strategy,
+                enable_early_auction_rush=enable_early_auction_rush,
+            )
             if want_rush:
                 return ActionInstruction(
                     command=CommandType.TRIGGER_EARLY_AUCTION,
@@ -1279,7 +1296,11 @@ def plan_next_instruction(
         )
 
     if obs.phase == "CLUE_WAIT":
-        want_rush, rush_reason = _should_trigger_early_auction(obs, strategy)
+        want_rush, rush_reason = _should_trigger_early_auction(
+            obs,
+            strategy,
+            enable_early_auction_rush=enable_early_auction_rush,
+        )
         if want_rush:
             return ActionInstruction(
                 command=CommandType.TRIGGER_EARLY_AUCTION,
