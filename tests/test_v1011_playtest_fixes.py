@@ -384,7 +384,7 @@ def test_item2_in_match_anti_misexit_guard_in_app_source() -> None:
     assert "_has_in_match_anchors" in app_src
     assert "_handle_in_match_overlay" in app_src
     assert "预测器计算繁忙，复用缓存/等待" in app_src
-    assert '"wait_ms": 400 if request_decision else None' in app_src
+    assert "180 if is_final_fast else 400" in app_src
 
 
 # ---------------------------------------------------------------------------

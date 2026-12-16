@@ -1,9 +1,9 @@
 {
   "id": "auction_afk",
   "name": "拍卖大亨挂机助手",
-  "summary": "绝区零拍卖大亨全自动游玩与挂机插件：适配 zzz-auction-predictor v1.0.12 双向采信闭环（原生 OneDragon 收益战报推送、提前抢拍安全开关、首局冷启动预热与繁忙快速重试、非 16:9 分辨率告警、committed 门控与结算高可靠回传），亦支持大众场20万跟拍、纯挂机分红与富豪场妮可压分。",
-  "version": "1.0.12",
-  "versionCode": 12,
+  "summary": "绝区零拍卖大亨全自动游玩与挂机插件：适配 zzz-auction-predictor v1.0.13 双向采信闭环（快捷手册防误点丽都城募、终局6秒内高速轮询与点击前倒计时二次复核、暂态/wait 禁止抢跑继续、50% 回合超时告警与本地安全兜底、大厅真实余额差校准收益战报与结算满帧留帧），亦支持大众场20万跟拍、纯挂机分红与富豪场妮可压分。",
+  "version": "1.0.13",
+  "versionCode": 13,
   "author": {
     "name": "LS-plan",
     "url": "https://github.com/LS-plan"

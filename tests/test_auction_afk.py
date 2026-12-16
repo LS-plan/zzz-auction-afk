@@ -672,8 +672,8 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
 
 def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.12"
-    assert meta["versionCode"] >= 12
+    assert meta["version"] == "1.0.13"
+    assert meta["versionCode"] >= 13
     assert "network" in meta["risk"]
 
     fake_exe = tmp_path / "zzz-auction-server.exe"
@@ -1061,7 +1061,7 @@ def test_v1011_app_settlement_buffer_and_yeshunguang_guard() -> None:
     app_src = (PLUGIN_REPO / "auction_afk" / "app.py").read_text(encoding="utf-8")
     assert '"品类揭示" in joined' in app_src
     assert "force=True" in app_src
-    assert "time.sleep(1.0)" in app_src
+    assert "SETTLEMENT_FULL_BOARD_DWELL_SEC" in app_src
     assert '"plugin_match_seq": self._match_seq' in app_src
 
 

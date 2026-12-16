@@ -19,6 +19,56 @@ from typing import Any
 
 from .const import ARENA_BID_STEPS, ARENA_ENTRY_FEES, ARENA_MIN_START_BIDS
 
+# 各交互阶段默认时限（秒），用于 50% 回合超时监测与告警兜底
+PHASE_DURATION_DEFAULTS: dict[str, float] = {
+    "CLUE_BUY": 30.0,
+    "CLUE_AUCTION": 30.0,
+    "FINAL_BID": 15.0,
+}
+
+# 终局 <= 6s 高速轮询窗口参数
+FINAL_BID_FAST_POLL_THRESHOLD_SEC: int = 6
+FINAL_BID_FAST_POLL_INTERVAL_SEC: float = 0.25
+
+
+def is_provisional_or_wait_decision(
+    decision: dict[str, Any] | None,
+    phase: str = "",
+) -> tuple[bool, str]:
+    """判断预测器决策是否处于暂态（refreshing / provisional / provisional_stale_posterior）或显式 wait。"""
+    if not isinstance(decision, dict):
+        return False, ""
+    pred = decision.get("prediction") if isinstance(decision.get("prediction"), dict) else {}
+    if bool(decision.get("refreshing")) or bool(pred.get("refreshing")):
+        return True, "预测器后验刷新中（refreshing=True），短重试暂不跳过"
+    if (
+        bool(decision.get("provisional_stale_posterior"))
+        or bool(pred.get("provisional_stale_posterior"))
+        or bool(decision.get("provisional"))
+    ):
+        return True, "预测器后验暂态未稳定（provisional），短重试暂不跳过"
+
+    ph = str(phase or decision.get("phase") or "").upper()
+    if ph == "CLUE_BUY":
+        cb = decision.get("clue_buy") if isinstance(decision.get("clue_buy"), dict) else {}
+        act = str(cb.get("action") or "").strip().lower()
+        if act == "wait":
+            return True, str(cb.get("reason") or "预测器线索评估计算中（action=wait），短重试暂不跳过")
+        if bool(cb.get("provisional")) or bool(cb.get("provisional_stale_posterior")):
+            return True, str(cb.get("reason") or "预测器线索评估暂态（provisional），短重试暂不跳过")
+    elif ph == "CLUE_AUCTION":
+        ca = decision.get("clue_auction") if isinstance(decision.get("clue_auction"), dict) else {}
+        act = str(ca.get("action") or "").strip().lower()
+        if act == "wait":
+            return True, str(ca.get("reason") or "预测器抢拍评估计算中（action=wait）")
+        if bool(ca.get("provisional")) or bool(ca.get("provisional_stale_posterior")):
+            return True, str(ca.get("reason") or "预测器抢拍评估暂态（provisional）")
+    elif ph == "FINAL_BID":
+        fb = decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else {}
+        if bool(fb.get("provisional")) or bool(fb.get("provisional_stale_posterior")):
+            return True, str(fb.get("reason") or "预测器终局评估暂态（provisional）")
+    return False, ""
+
 
 class CommandType(str, Enum):
     """状态机发往控制器的原子/组合操作指令枚举。"""
@@ -619,6 +669,13 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     ):
         return "MAZE_HUB", 0
 
+    # 8.5 误入「丽都城募」（战令界面，非快捷手册，需立即 ESC 退出并重试打开快捷手册）
+    if (
+        "丽都城募" in joined
+        or ("城募等级" in joined and any(k in joined for k in ("成长计划", "典藏计划", "城募奖励")))
+    ) and not any(k in joined for k in ("迷宫诡域", "暗狱求生", "周期征讨")):
+        return "LIDU_CITY_FUND", 0
+
     # 9. F2 快捷手册（目标 / 日常 / 训练 / 作战 -> 周期征讨 -> 迷宫诡域：暗狱求生 前往）
     manual_tabs_hit = sum(1 for k in ("目标", "日常", "训练", "作战", "战术") if k in joined)
     if (
@@ -992,6 +1049,7 @@ def plan_next_instruction(
     clue_already_bought: bool = False,
     max_final_bid_cap: int = 0,
     agent_switch_done: bool = False,
+    allow_uncommitted_final_bid: bool = False,
 ) -> ActionInstruction:
     """核心策略决策函数：把感知快照（含预测器决策）转化为唯一、可执行、带防重保护的操作指令。"""
     if obs.phase == "LOBBY":
@@ -1113,17 +1171,26 @@ def plan_next_instruction(
             and not obs.bought_clue_this_round
             and not clue_already_bought
         ):
-            if isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
-                cb = obs.predictor_decision.get("clue_buy") or {}
-                if obs.predictor_decision.get("committed") is False:
+            is_prov, prov_reason = is_provisional_or_wait_decision(obs.predictor_decision, "CLUE_BUY")
+            if is_prov:
+                if obs.countdown_sec is None or obs.countdown_sec > 2.5:
                     return ActionInstruction(
                         command=CommandType.WAIT,
-                        wait_seconds=0.5,
-                        reason=str(
-                            cb.get("reason")
-                            or f"第{obs.round_num or '?'}回合等待预测器线索评估稳定（committed=False，暂不点继续）"
-                        ),
+                        wait_seconds=0.35,
+                        reason=prov_reason or f"第{obs.round_num or '?'}回合预测器线索计算中，0.35s 短重试（不抢跑点继续）",
                     )
+            elif isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
+                cb = obs.predictor_decision.get("clue_buy") or {}
+                if obs.predictor_decision.get("committed") is False:
+                    if obs.countdown_sec is None or obs.countdown_sec > 2.5:
+                        return ActionInstruction(
+                            command=CommandType.WAIT,
+                            wait_seconds=0.35,
+                            reason=str(
+                                cb.get("reason")
+                                or f"第{obs.round_num or '?'}回合等待预测器线索评估稳定（committed=False，暂不点继续）"
+                            ),
+                        )
                 slot = int(cb.get("slot") or 0)
                 if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
                     card = next((c for c in obs.shop_clues if c.slot == slot), None)
@@ -1143,10 +1210,10 @@ def plan_next_instruction(
                             cooldown_seconds=1.2,
                             reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
                         )
-            elif obs.countdown_sec is None or obs.countdown_sec >= 5:
+            elif obs.countdown_sec is None or obs.countdown_sec > 2.5:
                 return ActionInstruction(
                     command=CommandType.WAIT,
-                    wait_seconds=0.6,
+                    wait_seconds=0.35,
                     reason=f"第{obs.round_num or '?'}回合等待预测器完成线索评估（暂不跳过）",
                 )
 
@@ -1317,6 +1384,19 @@ def plan_next_instruction(
         )
 
     if obs.phase == "FINAL_BID":
+        in_final_6s = (
+            obs.countdown_sec is not None
+            and 0 < obs.countdown_sec <= FINAL_BID_FAST_POLL_THRESHOLD_SEC
+        )
+        hold_wait_sec = FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 1.3
+        if obs.countdown_sec is not None and obs.countdown_sec <= 0:
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=0,
+                wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC,
+                reason="终局倒计时已归零(0s)，中止出价等待结算",
+            )
+
         snap = obs.final_bid or FinalBidSnapshot(0, 0, False, None)
         pred_fb = (
             obs.predictor_decision.get("final_bid")
@@ -1347,7 +1427,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=0,
-                wait_seconds=1.3,
+                wait_seconds=hold_wait_sec,
                 reason=f"终局不出价（{cap_note}），坐等结算吃25%败方分红",
             )
 
@@ -1355,7 +1435,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.3,
+                wait_seconds=hold_wait_sec,
                 reason=str((pred_fb or {}).get("reason") or f"预测器判定当前已领先/暂缓，收手阈值 {dyn_cap:,}"),
             )
 
@@ -1363,7 +1443,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.3,
+                wait_seconds=hold_wait_sec,
                 reason=f"已以 {max(snap.my_bid, snap.highest_bid):,} 领先（收手阈值 {dyn_cap:,}），停止操作等待成交",
             )
 
@@ -1371,7 +1451,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.5,
+                wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 1.5,
                 reason="本局 5 次出价机会已用完，等待结算",
             )
 
@@ -1380,11 +1460,13 @@ def plan_next_instruction(
             and isinstance(obs.predictor_decision, dict)
             and obs.predictor_decision.get("committed") is False
             and pred_fb_action == "bid"
+            and not allow_uncommitted_final_bid
+            and (obs.countdown_sec is None or obs.countdown_sec > 3)
         ):
             return ActionInstruction(
                 command=CommandType.WAIT,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=0.5,
+                wait_seconds=0.20 if in_final_6s else 0.5,
                 reason="等待预测器终局出价决策确认（committed=False）",
             )
 
@@ -1392,7 +1474,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.WAIT,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=min(1.0, bid_cooldown_remaining),
+                wait_seconds=min(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 1.0, bid_cooldown_remaining),
                 reason=f"刚提交过出价，防连点冷却剩余 {bid_cooldown_remaining:.1f}s",
             )
 
@@ -1413,7 +1495,7 @@ def plan_next_instruction(
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.3,
+                wait_seconds=hold_wait_sec,
                 reason=f"场上已有人出价 {snap.highest_bid:,}，妮可压分不追高，保本吃分红",
             )
 
@@ -1427,7 +1509,7 @@ def plan_next_instruction(
                     return ActionInstruction(
                         command=CommandType.WAIT,
                         dynamic_bid_cap=dyn_cap,
-                        wait_seconds=0.45,
+                        wait_seconds=0.20 if in_final_6s else 0.45,
                         reason=f"终局出价时机等待：{timing_reason}",
                     )
 
@@ -1438,7 +1520,7 @@ def plan_next_instruction(
                 return ActionInstruction(
                     command=CommandType.WAIT,
                     dynamic_bid_cap=dyn_cap,
-                    wait_seconds=0.8,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.8,
                     reason=(
                         f"{bid_expr} ≤ 收手阈值 {dyn_cap:,}，但卡芙卡({snap.kafka_seat}P)尚未出价且余{obs.countdown_sec or '≥5'}s，"
                         "卡妈不动我不动（卡妈动或进5秒内立即按收益跟进）"
@@ -1456,8 +1538,8 @@ def plan_next_instruction(
                 target_text="确认出价" if eff_btn == "confirm_bid" else "最低出价",
                 target_area="终局-确认出价按钮" if eff_btn == "confirm_bid" else "终局-最低出价按钮",
                 dynamic_bid_cap=dyn_cap,
-                wait_seconds=1.0,
-                cooldown_seconds=1.5,
+                wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 1.0,
+                cooldown_seconds=0.8 if in_final_6s else 1.5,
                 recommended_button=eff_btn,
                 reason=f"{kafka_tag}{bid_expr} ≤ 收手阈值 {dyn_cap:,}（{cap_note}），{btn_desc}",
             )
@@ -1465,7 +1547,7 @@ def plan_next_instruction(
         return ActionInstruction(
             command=CommandType.HOLD_OR_EAT_DIVIDEND,
             dynamic_bid_cap=dyn_cap,
-            wait_seconds=1.3,
+            wait_seconds=hold_wait_sec,
             reason=f"{bid_expr} > 收手阈值 {dyn_cap:,}（{cap_note}），不再加价坐等吃25%分红",
         )
 
@@ -1539,6 +1621,12 @@ def parse_settlement_snapshot(ocr_texts: list[str]) -> SettlementSnapshot:
             or (not dividend and net_delta < 0)
         )
     )
+    # 败方绝不按获拍者「真值 - 成交价」计算净盈亏（防止动画期/误读把获拍者亏损当成本人 -438万）
+    if not won:
+        if winner_cost > 0 and actual_val > 0 and net_delta == (actual_val - winner_cost) and abs(net_delta) > 500_000:
+            net_delta = 0
+        elif net_delta < -1_500_000:
+            net_delta = 0
 
     return SettlementSnapshot(
         won=won,

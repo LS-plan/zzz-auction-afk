@@ -149,10 +149,10 @@ def _make_config(AuctionAfkConfig, **overrides):
 
 def test_v1012_version_and_config_defaults(monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.12"
-    assert meta["versionCode"] == 12
+    assert meta["version"] == "1.0.13"
+    assert meta["versionCode"] == 13
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.12"' in pyproject
+    assert 'version = "1.0.13"' in pyproject
 
     _, AuctionAfkConfig, ProfitNotifyModeEnum, _ = _install_od_stubs(monkeypatch)
     assert ProfitNotifyModeEnum.EVERY_5.value.value == 5
@@ -200,6 +200,7 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     )
     cfg = _make_config(AuctionAfkConfig, profit_notify_interval=2, target_matches=2)
     app = AuctionAfkApp(ctx, cfg)
+    app._settlement_dwell_sec = 0.0
     app.last_screenshot = np.full((1080, 1920, 3), 90, dtype=np.uint8)
     app._click_ocr_or_area = lambda *a, **k: True
 

@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,7 @@ class PredictorBridgeClient:
             self.url = f"{cleaned}/api/bridge/onedragon"
         self.health_url = f"{self.base_url}/api/bridge/health"
         self.state_url = f"{self.base_url}/api/state"
+        self.telemetry_summary_url = f"{self.base_url}/api/telemetry/summary"
         self.capture_start_url = f"{self.base_url}/api/capture/start"
         self.hud_launch_url = f"{self.base_url}/api/hud/launch"
         self.min_interval_sec = min_interval_sec
@@ -102,6 +104,10 @@ class PredictorBridgeClient:
         self.last_decision: dict[str, Any] | None = None
         self.last_decision_ts: float = 0.0
         self.last_rtt_ms: float = 0.0
+        self._rtt_samples_ms: deque[float] = deque(maxlen=8)
+        self._action_overhead_ms: deque[float] = deque(maxlen=8)
+        self.last_settlement_info: dict[str, Any] | None = None
+        self.last_settlement_hold_ms: int | None = None
         self.is_online: bool = False
         self.requires_activation: bool = False
         self.server_needs_frame: bool | None = None
@@ -364,6 +370,52 @@ class PredictorBridgeClient:
         if isinstance(dec, dict) and dec.get("ready"):
             self.last_decision = dec
             self.last_decision_ts = time.monotonic()
+        st_info = data.get("settlement")
+        if isinstance(st_info, dict):
+            self.last_settlement_info = st_info
+        hold_ms = data.get("settlement_hold_ms")
+        if hold_ms is not None:
+            try:
+                self.last_settlement_hold_ms = int(hold_ms)
+            except (TypeError, ValueError):
+                pass
+
+    def _record_rtt_ms(self, rtt_ms: float) -> None:
+        """记录最近桥接 RTT（ms），供动态估算真实执行延迟。"""
+        val = round(max(0.0, float(rtt_ms)), 1)
+        self.last_rtt_ms = val
+        if 0.0 < val <= 5000.0:
+            self._rtt_samples_ms.append(val)
+
+    def record_action_overhead_ms(self, overhead_ms: float) -> None:
+        """记录截屏/OCR/点击等本地执行开销（ms），用于与桥接 RTT 合成 exec_latency_ms。"""
+        try:
+            val = float(overhead_ms)
+        except (TypeError, ValueError):
+            return
+        if val > 0.0:
+            self._action_overhead_ms.append(max(20.0, min(2500.0, val)))
+
+    def estimate_exec_latency_ms(self) -> int:
+        """综合最近桥接 RTT 与本地截屏/点击耗时，估算真实执行延迟（ms）。"""
+        if self._rtt_samples_ms:
+            s_rtt = sorted(self._rtt_samples_ms)
+            rtt_est = s_rtt[len(s_rtt) // 2]
+        else:
+            rtt_est = self.last_rtt_ms if self.last_rtt_ms > 0.0 else 120.0
+
+        if self._action_overhead_ms:
+            s_ov = sorted(self._action_overhead_ms)
+            overhead_est = s_ov[len(s_ov) // 2]
+        else:
+            overhead_est = 350.0
+
+        return int(round(max(150.0, min(3500.0, rtt_est + overhead_est))))
+
+    def fetch_telemetry_summary(self, timeout_sec: float = 0.8) -> dict[str, Any] | None:
+        """拉取本地预测器 `/api/telemetry/summary` 权威统计（不可用时静默返回 None）。"""
+        data = self._get_json(self.telemetry_summary_url, timeout_sec=timeout_sec)
+        return data if isinstance(data, dict) else None
 
     def check_health(self, timeout_sec: float = 0.25) -> dict[str, Any] | None:
         """快速探活本地预测器服务端，返回服务状态或 None。"""
@@ -396,6 +448,8 @@ class PredictorBridgeClient:
         req_payload["request_decision"] = True
         if req_payload.get("wait_ms") is None:
             req_payload["wait_ms"] = 400
+        if req_payload.get("exec_latency_ms") is None:
+            req_payload["exec_latency_ms"] = self.estimate_exec_latency_ms()
         if screen_rgb is not None:
             b64 = encode_frame_jpeg_b64(screen_rgb)
             if b64:
@@ -415,7 +469,7 @@ class PredictorBridgeClient:
             )
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
-                self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                self._record_rtt_ms((time.perf_counter() - t0) * 1000.0)
                 if raw:
                     data = json.loads(raw)
                     self.requires_activation = False
@@ -441,7 +495,7 @@ class PredictorBridgeClient:
                     self.last_status = "not_ready"
                     return dec if isinstance(dec, dict) else None
         except Exception as exc:
-            self.last_rtt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            self._record_rtt_ms((time.perf_counter() - t0) * 1000.0)
             if _is_activation_error(exc):
                 self.is_online = True
                 self.requires_activation = True
