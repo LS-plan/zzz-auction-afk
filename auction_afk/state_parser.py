@@ -86,6 +86,7 @@ class CommandType(str, Enum):
     CONFIRM_EARLY_AUCTION = "confirm_early_auction"
     DISMISS_IN_MATCH_POPUP = "dismiss_in_match_popup"
     DISMISS_PLAYER_DETAIL = "dismiss_player_detail"
+    DISMISS_KICKED_RETURN_POPUP = "dismiss_kicked_return_popup"
     SUBMIT_MIN_BID = "submit_min_bid"
     HOLD_OR_EAT_DIVIDEND = "hold_or_eat_dividend"
     CONFIRM_SETTLEMENT_NEXT = "confirm_settlement_next"
@@ -542,6 +543,43 @@ def parse_shop_clue_cards_from_ocr(
     return tuple(cards)
 
 
+KICKED_RETURN_POPUP_KEYWORDS: tuple[str, ...] = (
+    "其他设备登录",
+    "已在其他设备",
+    "账号已在其他",
+    "连接已断开",
+    "连接断开",
+    "断开连接",
+    "返回登录",
+    "网络断开",
+    "网络连接异常",
+    "重新登录",
+    "登录已失效",
+)
+KICKED_RETURN_BUTTON_KEYWORDS: tuple[str, ...] = ("返回", "确认", "确定")
+
+
+def is_kicked_or_disconnected_popup(ocr_texts: list[str]) -> bool:
+    """判断整帧 OCR 是否为双端顶号 / 断线 / 返回登录提示弹窗。
+
+    要求同时命中：
+    1. 顶号/断线语义关键词（如「其他设备登录」「已在其他设备」「连接已断开」「返回登录」「网络断开」「重新登录」）；
+    2. 独立的按钮级文本（「返回」「返回登录」「确认」「确定」，长度 <= 6，避免仅凭正文里的「返回登录」误触发）。
+    """
+    cleaned = [str(t).strip() for t in ocr_texts if str(t).strip()]
+    if not cleaned:
+        return False
+    joined = " ".join(cleaned)
+    if not any(k in joined for k in KICKED_RETURN_POPUP_KEYWORDS):
+        return False
+    has_button = any(
+        s in ("返回", "返回登录", "确认", "确定")
+        or (len(s) <= 6 and any(btn in s for btn in KICKED_RETURN_BUTTON_KEYWORDS))
+        for s in cleaned
+    )
+    return has_button
+
+
 def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     """根据整帧 OCR 文本精确判断当前界面阶段与回合数。
 
@@ -655,6 +693,10 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
         for k in ("线索公示", "公共线索", "线索展示", "本轮已购", "已有线索", "提前竞拍", "参考估值")
     ):
         return "CLUE_WAIT", round_num
+
+    # 6.5 双端顶号 / 断线 / 返回登录弹窗（置于局内阶段之后、大厅/兜底之前，绝不误触局内画面）
+    if is_kicked_or_disconnected_popup(ocr_texts):
+        return "KICKED_RETURN_POPUP", 0
 
     # 7. 拍卖大亨选场大厅
     if any(k in joined for k in ("大众场", "新贵场", "富豪场")) and any(
@@ -1125,6 +1167,14 @@ def plan_next_instruction(
             target_text="关闭",
             wait_seconds=0.8,
             reason="检测到误点头像弹出的「玩家详情」弹窗：点击关闭/空白处返回局内",
+        )
+
+    if obs.phase == "KICKED_RETURN_POPUP":
+        return ActionInstruction(
+            command=CommandType.DISMISS_KICKED_RETURN_POPUP,
+            target_text="返回",
+            wait_seconds=1.5,
+            reason="检测到顶号/断线提示弹窗：点击OCR定位的「返回」/「确认」按钮恢复",
         )
 
     if obs.phase == "EARLY_RUSH_BANNER":

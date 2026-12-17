@@ -149,10 +149,10 @@ def _make_config(AuctionAfkConfig, **overrides):
 
 def test_v1012_version_and_config_defaults(monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.13"
-    assert meta["versionCode"] == 13
+    assert meta["version"] == "1.0.14"
+    assert meta["versionCode"] == 14
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.13"' in pyproject
+    assert 'version = "1.0.14"' in pyproject
 
     _, AuctionAfkConfig, ProfitNotifyModeEnum, _ = _install_od_stubs(monkeypatch)
     assert ProfitNotifyModeEnum.EVERY_5.value.value == 5

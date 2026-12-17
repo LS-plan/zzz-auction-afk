@@ -674,6 +674,76 @@ class AuctionAfkApp(ZApplication):
 
         return None
 
+    def _find_kicked_return_button(self, ocr_map: dict) -> tuple[str, Point] | None:
+        """从顶号/断线弹窗 OCR 框中安全定位「返回」/「确认」按钮，避开左上角导航返回键与正文长句。"""
+        if not ocr_map:
+            return None
+        img = self.last_screenshot
+        h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+        sx, sy = REF_W / float(w), REF_H / float(h)
+
+        exact_targets = ("返回", "返回登录", "确认", "确定")
+        sub_targets = ("返回", "确认", "确定")
+
+        for exact_only, targets in ((True, exact_targets), (False, sub_targets)):
+            for kw in targets:
+                for text, mrl in ocr_map.items():
+                    s = str(text).strip()
+                    if not s:
+                        continue
+                    if exact_only:
+                        matched = s == kw
+                    else:
+                        matched = len(s) <= 6 and kw in s
+                    if not matched:
+                        continue
+                    results = getattr(mrl, "results", None)
+                    if not results:
+                        max_r = getattr(mrl, "max", None)
+                        results = [max_r] if max_r is not None else []
+                    for res in results:
+                        c = getattr(res, "center", None)
+                        if c is None:
+                            continue
+                        px, py = int(round(c.x * sx)), int(round(c.y * sy))
+                        # 避开左上角常规导航「返回」图标区域，防止误点无关返回键
+                        if px < 260 and py < 150:
+                            continue
+                        label = "返回" if "返回" in s else ("确认" if "确认" in s else "确定")
+                        return label, Point(px, py)
+        return None
+
+    def _handle_kicked_return_popup(self, obs: FrameObservation) -> OperationRoundResult | None:
+        """安全处理双端顶号 / 断线 / 返回登录提示弹窗（仅限大厅/空闲/异常兜底，局内锚点存在时绝不误触）。"""
+        if obs.phase != "KICKED_RETURN_POPUP":
+            return None
+        if self._has_in_match_anchors(self._last_full_texts):
+            return None
+        found = self._find_kicked_return_button(self._last_ocr_map)
+        if found is None:
+            self._log_sync("检测到顶号/断线提示弹窗，但未定位到安全弹窗按钮，等待画面刷新")
+            return self.round_wait(status="等待顶号/断线弹窗按钮就绪", wait=1.0)
+        btn_label, pt = found
+        clicked = smart_click_point(
+            self.ctx,
+            pt,
+            prefer_bg_virtual=self.config.enable_bg_virtual_click,
+            press_time=0.20,
+            target_label=f"ocr:kicked_return:{btn_label}",
+        )
+        if not clicked:
+            return self.round_wait(status="顶号/断线弹窗按钮点击重试", wait=1.0)
+        self.unknown_streak = 0
+        self.in_match = False
+        self._active_round = 0
+        self.nav_non_world_streak = 0
+        self.nav_esc_steps = 0
+        self.saw_match_popup = False
+        self.match_ready_clicked = False
+        self.match_click_ts = 0.0
+        self._log_sync(f"检测到顶号/断线提示弹窗，已自动点击「{btn_label}」", force=True)
+        return self.round_wait(status=f"已自动点击顶号/断线弹窗「{btn_label}」", wait=1.5)
+
     def _execute_early_auction(
         self,
         obs: FrameObservation,
@@ -1350,6 +1420,9 @@ class AuctionAfkApp(ZApplication):
         overlay_res = self._handle_in_match_overlay(obs)
         if overlay_res is not None:
             return overlay_res
+        kicked_res = self._handle_kicked_return_popup(obs)
+        if kicked_res is not None:
+            return kicked_res
         if obs.phase == "LOBBY":
             self.unknown_streak = 0
             return self.round_success(status="去大厅匹配")
@@ -1432,6 +1505,9 @@ class AuctionAfkApp(ZApplication):
     @operation_node(name="进入拍卖大厅", node_max_retry_times=40)
     def enter_auction_lobby(self) -> OperationRoundResult:
         obs = self._observe_frame()
+        kicked_res = self._handle_kicked_return_popup(obs)
+        if kicked_res is not None:
+            return kicked_res
         if obs.phase == "LOBBY":
             self.nav_non_world_streak = 0
             self._log_sync("已进入拍卖大亨大厅", force=True)
@@ -1604,6 +1680,9 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="达到目标局数")
 
         obs = self._observe_frame()
+        kicked_res = self._handle_kicked_return_popup(obs)
+        if kicked_res is not None:
+            return kicked_res
         if obs.phase == "CHAR_SELECT":
             return self.round_success(status="去选择代理人")
         if obs.phase == "MATCH_POPUP":
@@ -1713,6 +1792,9 @@ class AuctionAfkApp(ZApplication):
     @operation_node(name="等待匹配准备", node_max_retry_times=180)
     def wait_match_and_ready(self) -> OperationRoundResult:
         obs = self._observe_frame()
+        kicked_res = self._handle_kicked_return_popup(obs)
+        if kicked_res is not None:
+            return self.round_success(status="回到检测", wait=1.5)
 
         if obs.phase in ("CLUE_BUY", "CLUE_CONFIRM_MODAL"):
             self._warmup_bridge_before_first_match(phase="CLUE_BUY")
