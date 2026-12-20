@@ -90,8 +90,9 @@ def _green_check_ratio(frame_1080: np.ndarray, rect: tuple[int, int, int, int]) 
     h_ch = hsv[:, :, 0]
     s_ch = hsv[:, :, 1]
     v_ch = hsv[:, :, 2]
-    # 绝区零绿勾圆圈：亮草绿/荧光绿（OpenCV H: 36~85, S >= 115, V >= 100）
-    mask = (h_ch >= 36) & (h_ch <= 85) & (s_ch >= 115) & (v_ch >= 100)
+    # 绝区零绿勾圆圈：亮草绿/荧光绿（OpenCV H: 50~85, S >= 115, V >= 100；
+    # 收紧下界至 50 彻底隔离悬停 [购买]/[竞价] 按钮的黄绿脉冲 H=30~36）
+    mask = (h_ch >= 50) & (h_ch <= 85) & (s_ch >= 115) & (v_ch >= 100)
     return float(mask.mean())
 
 

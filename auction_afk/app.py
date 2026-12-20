@@ -42,6 +42,7 @@ from .state_parser import (
     parse_ref_range_from_header,
     parse_settlement_snapshot,
     parse_shop_clue_cards_from_ocr,
+    parse_shop_quota_from_ocr,
     plan_next_instruction,
 )
 from .vision_scanner import (
@@ -146,7 +147,7 @@ class AuctionAfkApp(ZApplication):
         self.last_clue_skip_ts: float = 0.0
         self.last_clue_buy_ts: float = 0.0
         self.clue_skipped_rounds: set[int] = set()
-        self.clue_buy_attempts: dict[int, int] = {}
+        self.clue_buy_attempts: dict[tuple[int, int], int] = {}
         self.clue_wait_key: tuple[str, int] | None = None
         self.clue_wait_entered_ts: float = 0.0
         self.clue_wait_continue_clicked_key: tuple[str, int] | None = None
@@ -1134,6 +1135,8 @@ class AuctionAfkApp(ZApplication):
             shop_clues = ()
             awarded_private_clues: tuple[str, ...] = ()
             bought_clue = False
+            shop_quota_used: int | None = None
+            shop_quota_max: int | None = None
             if phase in ("CLUE_BUY", "CLUE_AUCTION"):
                 lead_slots = {
                     s for s in (1, 2, 3) if is_auction_slot_leading(self.last_screenshot, s)
@@ -1145,6 +1148,9 @@ class AuctionAfkApp(ZApplication):
                     leading_slots=lead_slots,
                 )
                 if phase == "CLUE_BUY":
+                    quota = parse_shop_quota_from_ocr(full_texts)
+                    if quota is not None:
+                        shop_quota_used, shop_quota_max = quota
                     bought_clue = detect_bought_clue_this_round(full_texts)
             elif phase == "EARLY_BID_CLUES":
                 awarded_private_clues = parse_private_clue_cards_from_ocr(
@@ -1246,6 +1252,9 @@ class AuctionAfkApp(ZApplication):
                 "skill_triggered": skill_triggered,
                 "shop_clues": [c.to_bridge_dict() for c in shop_clues],
                 "awarded_private_clues": list(awarded_private_clues),
+                "shop_quota_used": shop_quota_used,
+                "shop_quota_max": shop_quota_max,
+                "bought_clue_this_round": bought_clue if phase == "CLUE_BUY" else None,
                 "risk_profile": self.config.predictor_risk_profile,
                 "max_clue_buy_cost": self.config.max_clue_buy_cost,
                 "max_clue_auction_cost": self.config.max_clue_auction_cost,
@@ -1336,6 +1345,8 @@ class AuctionAfkApp(ZApplication):
                 shop_clues=shop_clues,
                 awarded_private_clues=awarded_private_clues,
                 bought_clue_this_round=bought_clue,
+                shop_quota_used=shop_quota_used,
+                shop_quota_max=shop_quota_max,
                 skill_triggered=skill_triggered,
                 predictor_decision=predictor_decision,
             )
@@ -1869,6 +1880,37 @@ class AuctionAfkApp(ZApplication):
         self._log_sync("等待匹配弹窗响应中")
         return self.round_wait(status="等待匹配状态同步", wait=1.0)
 
+    def _expected_clue_quota_max(self, obs: FrameObservation) -> int:
+        """返回本轮最大可购线索数（优先权威 footer 配额，缺失时菲奥娜 R1 按 2 处理）。"""
+        if obs.shop_quota_max is not None and obs.shop_quota_max >= 1:
+            return int(obs.shop_quota_max)
+        agent_id = (self._effective_agent_id() or "").strip().lower()
+        if agent_id == "fiona" and int(obs.round_num or 0) == 1:
+            return 2
+        return 1
+
+    def _is_clue_buy_exhausted(self, obs: FrameObservation) -> bool:
+        """判断本轮线索购买是否已达上限或所有待购槽位均已耗尽补点预算。"""
+        if obs.bought_clue_this_round:
+            return True
+        if obs.shop_quota_used is not None and obs.shop_quota_max is not None:
+            if obs.shop_quota_used >= obs.shop_quota_max:
+                return True
+        rd_key = obs.round_num if obs.round_num > 0 else 0
+        if rd_key <= 0:
+            return False
+        quota_max = self._expected_clue_quota_max(obs)
+        total_attempts = sum(cnt for (r, _s), cnt in self.clue_buy_attempts.items() if r == rd_key)
+        if total_attempts >= max(2, quota_max * 2):
+            return True
+        if isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
+            cb = obs.predictor_decision.get("clue_buy") or {}
+            if cb.get("action") == "buy_slot":
+                target_slot = int(cb.get("slot") or 0)
+                if target_slot in (1, 2, 3) and self.clue_buy_attempts.get((rd_key, target_slot), 0) >= 2:
+                    return True
+        return False
+
     # ------------------------------------------------------------------
     # 节点 6：线索购买决策（仅在 CLUE_BUY / CLUE_CONFIRM_MODAL 停留）
     # ------------------------------------------------------------------
@@ -1907,9 +1949,7 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="回到检测")
 
         rd_key = obs.round_num if obs.round_num > 0 else 0
-        already_bought = obs.bought_clue_this_round or (
-            rd_key > 0 and self.clue_buy_attempts.get(rd_key, 0) >= 2
-        )
+        already_bought = self._is_clue_buy_exhausted(obs)
         already_skipped = (
             (obs.round_num > 0 and obs.round_num in self.clue_skipped_rounds)
             or (time.monotonic() - self.last_clue_skip_ts < 2.8)
@@ -1963,8 +2003,11 @@ class AuctionAfkApp(ZApplication):
                 2: (1540, 585, 1820, 680),
                 3: (1540, 800, 1820, 895),
             }
-            attempts = self.clue_buy_attempts.get(rd_key, 0)
-            # 若首次点击后尚未检测到「本轮已购1/1」，允许在 1.2s 后自动补点一次（最多 2 次）
+            slot_key = (rd_key, int(inst.slot))
+            attempts = self.clue_buy_attempts.get(slot_key, 0)
+            if rd_key > 0 and attempts >= 2:
+                return self.round_wait(status=f"卡位#{inst.slot}已达补点上限，等待状态刷新", wait=0.8)
+            # 若首次点击后尚未检测到购买生效，允许在 1.2s 后对该槽位自动补点一次（单槽最多 2 次）
             if attempts > 0 and (time.monotonic() - self.last_clue_buy_ts < 1.2):
                 return self.round_wait(status="等待购买状态刷新", wait=0.55)
             gate_status, held_sec = self._decision_gate.evaluate(
@@ -1988,8 +2031,8 @@ class AuctionAfkApp(ZApplication):
             )
             if ok:
                 self.last_clue_buy_ts = time.monotonic()
-                if rd_key > 0:
-                    self.clue_buy_attempts[rd_key] = attempts + 1
+                if rd_key > 0 and inst.slot in (1, 2, 3):
+                    self.clue_buy_attempts[slot_key] = attempts + 1
             self._frame_gate.reset()
             return self.round_wait(status=f"已购买卡位#{inst.slot}线索", wait=inst.wait_seconds)
 

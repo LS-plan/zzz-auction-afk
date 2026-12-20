@@ -174,6 +174,8 @@ class FrameObservation:
     shop_clues: tuple[ShopClueCard, ...] = ()
     awarded_private_clues: tuple[str, ...] = ()
     bought_clue_this_round: bool = False
+    shop_quota_used: int | None = None
+    shop_quota_max: int | None = None
     skill_triggered: bool = False
     predictor_decision: dict[str, Any] | None = None
 
@@ -733,11 +735,32 @@ def detect_phase_and_round(ocr_texts: list[str]) -> tuple[str, int]:
     return "UNKNOWN", round_num
 
 
+def parse_shop_quota_from_ocr(ocr_texts: list[str]) -> tuple[int, int] | None:
+    """三态解析「本轮已购 X/Y」配额；拒绝 3/2、0/0、112 等噪声，返回 (used, max_q) 或 None。"""
+    if not ocr_texts:
+        return None
+    compact = re.sub(r"\s+", "", "".join(str(t) for t in ocr_texts))
+    m_q = re.search(
+        r"(?:本轮已购|已购(?:线索|次数)?|已购买)[:：]?(?<!\d)([0-9Oo])/([0-9])(?!\d)",
+        compact,
+    )
+    if not m_q:
+        return None
+    raw_used = "0" if m_q.group(1) in ("O", "o") else m_q.group(1)
+    used = int(raw_used)
+    limit = int(m_q.group(2))
+    if limit < 1 or limit > 4 or used < 0 or used > limit:
+        return None
+    return (used, limit)
+
+
 def detect_bought_clue_this_round(ocr_texts: list[str]) -> bool:
-    """判断本回合是否已购买个人线索（例如「本轮已购1/1」或「已达上限」）。"""
+    """判断本回合线索购买配额是否已用尽（优先解析权威「本轮已购 X/Y」，1/2 或 0/1 严禁误判已购满）。"""
+    quota = parse_shop_quota_from_ocr(ocr_texts)
+    if quota is not None:
+        used, limit = quota
+        return used >= limit
     joined = " ".join(ocr_texts)
-    if re.search(r"本轮已购\s*([1-9])\s*/\s*\1", joined):
-        return True
     if "已达上限" in joined or "已购买" in joined:
         return True
     return False
