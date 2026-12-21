@@ -210,8 +210,9 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert app.session_start_coins == 4_450_000
     assert app.session_latest_coins == 4_450_000
 
-    # Match 1 settlement (interval=2 -> should NOT push yet)
+    # Match 1 settlement (interval=2 -> should NOT push yet; deferred until lobby balance confirm)
     st1 = SettlementSnapshot(won=True, dividend_triggered=False, actual_value=2_697_000, winner_cost=2_372_000, net_delta=325_000)
+    real_observe = app._observe_frame
     app._observe_frame = lambda request_decision=False: FrameObservation(phase="SETTLEMENT", round_num=4, settlement=st1)
     app.settlement_and_return()
     assert app.completed_matches == 1
@@ -219,9 +220,14 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert app.session_net_delta == 325_000
     assert len(pushed) == 0
 
-    # Match 2 settlement (interval=2 -> MUST push interval report with image)
-    app.settlement_recorded_for_match = False
-    app.session_latest_coins = 4_622_000
+    # Return to lobby after Match 1 (+325,000 -> 4,775,000) and reset match state for Match 2
+    app._observe_frame = real_observe
+    ctx.ocr.run_ocr = lambda _img: {"新贵场": None, "入场费": None, "推荐本金": None, "匹配": None, "4,775,000 / 50K": None}
+    app._observe_frame()
+    app._reset_match_state()
+    assert len(pushed) == 0
+
+    # Match 2 settlement (interval=2) -> returns to lobby (-153,000 -> 4,622,000) -> MUST push interval report with image
     st2 = SettlementSnapshot(won=False, dividend_triggered=True, actual_value=2_200_000, winner_cost=2_500_000, net_delta=-153_000)
     app._observe_frame = lambda request_decision=False: FrameObservation(phase="SETTLEMENT", round_num=4, settlement=st2)
     app.settlement_and_return()
@@ -231,6 +237,11 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert app.session_net_delta == 172_000
     assert app.session_best_delta == 325_000
     assert app.session_worst_delta == -153_000
+    assert len(pushed) == 0  # Two-phase accounting: waits for lobby balance confirmation before sending report
+
+    app._observe_frame = real_observe
+    ctx.ocr.run_ocr = lambda _img: {"新贵场": None, "入场费": None, "推荐本金": None, "匹配": None, "4,622,000 / 50K": None}
+    app._observe_frame()
     assert len(pushed) == 1
     assert pushed[0]["title"] == "一条龙通知"
     assert pushed[0]["image"] is app.last_screenshot

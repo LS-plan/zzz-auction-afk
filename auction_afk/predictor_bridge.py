@@ -103,6 +103,10 @@ class PredictorBridgeClient:
         self.last_trust_demand_pct: float = 35.0
         self.last_decision: dict[str, Any] | None = None
         self.last_decision_ts: float = 0.0
+        self._last_decision_id: str | None = None
+        self._last_decision_server_age_sec: float = 0.0
+        self._last_decision_received_at: float = 0.0
+        self.last_decision_age_sec: float = 0.0
         self.last_rtt_ms: float = 0.0
         self._rtt_samples_ms: deque[float] = deque(maxlen=8)
         self._action_overhead_ms: deque[float] = deque(maxlen=8)
@@ -118,6 +122,12 @@ class PredictorBridgeClient:
         self._offline_failure_threshold: int = 3
         self._last_sent_ts: float = 0.0
         self._inflight: bool = False
+        self._push_lock = threading.Lock()
+        self._pending_push: tuple[bytes, float] | None = None
+        self._decision_req_lock = threading.Lock()
+        self._async_dec_lock = threading.Lock()
+        self._async_dec_inflight: bool = False
+        self._async_dec_pending: tuple[dict[str, Any], np.ndarray | None, float] | None = None
         self._spawned_proc: subprocess.Popen[Any] | None = None
 
     def _discover_predictor_dir(self, configured_dir: str = "") -> Path | None:
@@ -327,17 +337,37 @@ class PredictorBridgeClient:
         else:
             self.last_status = "conn_error_transient"
 
+    @staticmethod
+    def _extract_server_age_sec(dec: dict[str, Any]) -> float:
+        """从服务端决策提取跨进程证据/决策年龄（秒），不直接混用跨进程 monotonic 时间戳。"""
+        for key in ("decision_age_ms", "evidence_age_ms", "age_ms"):
+            raw = dec.get(key)
+            if raw is not None:
+                try:
+                    return max(0.0, float(raw) / 1000.0)
+                except (TypeError, ValueError):
+                    pass
+        return 0.0
+
+    def get_decision_age_sec(self, now: float | None = None) -> float:
+        """计算本地缓存决策的真实跨进程年龄：age_now = server_age + local_elapsed。"""
+        if self.last_decision_ts <= 0.0:
+            return float("inf")
+        cur = time.monotonic() if now is None else float(now)
+        return max(0.0, cur - self.last_decision_ts)
+
     def _get_reusable_cached_decision(
         self,
         phase: str,
         round_num: int,
         max_age_sec: float = 3.0,
     ) -> dict[str, Any] | None:
-        """在预测器繁忙/瞬时超时时，复用 3.0s 内同阶段同回合的有效决策缓存。"""
+        """在预测器繁忙/瞬时超时时，复用 3.0s 内同阶段同回合的只读观测缓存（严格禁止发起新交易）。"""
         dec = self.last_decision
         if not isinstance(dec, dict) or not dec.get("ready"):
             return None
-        if self.last_decision_ts <= 0.0 or (time.monotonic() - self.last_decision_ts) > max_age_sec:
+        age_now = self.get_decision_age_sec()
+        if age_now > max_age_sec:
             return None
         if str(dec.get("phase") or "") != str(phase or ""):
             return None
@@ -346,10 +376,23 @@ class PredictorBridgeClient:
         reused = dict(dec)
         reused["cached"] = True
         reused["busy"] = True
+        reused["stale"] = True
+        reused["trade_allowed"] = False
+        reused["trade_block_reason"] = str(
+            reused.get("trade_block_reason") or "stale_or_busy_cached_decision"
+        )
+        reused["decision_age_ms"] = round(age_now * 1000.0)
+        self.last_decision_age_sec = age_now
         return reused
 
     def apply_server_feedback(self, data: dict[str, Any]) -> None:
-        """按 Predictor 返回的 recommended_interval_sec 动态伸缩采信推送频率（0.25s~3.0s）。"""
+        """按 Predictor 返回的 recommended_interval_sec 动态伸缩采信推送频率（0.25s~3.0s）。
+
+        关键并发安全契约（2B.4）：
+        - 仅真正新鲜、非 busy、非 stale、非 provisional 的新决策允许刷新 `last_decision_ts`。
+        - 相同 `decision_id` / `decision_revision` 重复返回或 `busy=True` / `stale=True` 严禁重置证据时间戳，
+          真实年龄严格按 `age_now = server_age + local_elapsed` 单调递增。
+        """
         self.is_online = True
         self._consecutive_conn_failures = 0
         rec = data.get("recommended_interval_sec")
@@ -366,10 +409,44 @@ class PredictorBridgeClient:
                 pass
         if "needs_frame" in data:
             self.server_needs_frame = bool(data.get("needs_frame"))
+        is_busy = bool(data.get("busy"))
         dec = data.get("decision")
         if isinstance(dec, dict) and dec.get("ready"):
-            self.last_decision = dec
-            self.last_decision_ts = time.monotonic()
+            now = time.monotonic()
+            server_age_sec = self._extract_server_age_sec(dec)
+            is_stale = bool(dec.get("stale") or dec.get("cached") or dec.get("busy"))
+            is_provisional = bool(
+                dec.get("provisional")
+                or dec.get("provisional_stale_posterior")
+                or dec.get("refreshing")
+            )
+            dec_id = str(dec.get("decision_id") or dec.get("decision_revision") or "").strip()
+            same_decision_id = bool(dec_id and self._last_decision_id and dec_id == self._last_decision_id)
+
+            if is_busy or is_stale or is_provisional:
+                # 严禁在 busy/stale/provisional 返回时延长已有缓存寿命
+                if self.last_decision_ts > 0.0:
+                    if server_age_sec > 0.0:
+                        self.last_decision_ts = min(self.last_decision_ts, now - server_age_sec)
+                    self.last_decision_age_sec = max(0.0, now - self.last_decision_ts)
+                else:
+                    self.last_decision_age_sec = server_age_sec
+            elif same_decision_id and self.last_decision_ts > 0.0:
+                # 同一 decision_id 重复返回：仅更新最近收到时间，绝不重置证据生成时间
+                self.last_decision = dec
+                self._last_decision_received_at = now
+                self._last_decision_server_age_sec = max(self._last_decision_server_age_sec, server_age_sec)
+                if server_age_sec > 0.0:
+                    self.last_decision_ts = min(self.last_decision_ts, now - server_age_sec)
+                self.last_decision_age_sec = max(0.0, now - self.last_decision_ts)
+            else:
+                # 真正新鲜的新决策：以 (now - server_age_sec) 作为跨进程证据生成起点
+                self.last_decision = dec
+                self._last_decision_id = dec_id or None
+                self._last_decision_server_age_sec = server_age_sec
+                self._last_decision_received_at = now
+                self.last_decision_ts = now - server_age_sec
+                self.last_decision_age_sec = server_age_sec
         st_info = data.get("settlement")
         if isinstance(st_info, dict):
             self.last_settlement_info = st_info
@@ -443,7 +520,21 @@ class PredictorBridgeClient:
         screen_rgb: np.ndarray | None = None,
         timeout_sec: float = 1.8,
     ) -> dict[str, Any] | None:
-        """同步推送采信数据（含可选截屏）并立即获取预测器决策 JSON。"""
+        """同步推送采信数据（含可选截屏）并立即获取预测器决策 JSON（单在途锁串行化，防并发风暴）。"""
+        with self._decision_req_lock:
+            return self._request_decision_locked(
+                payload,
+                screen_rgb=screen_rgb,
+                timeout_sec=timeout_sec,
+            )
+
+    def _request_decision_locked(
+        self,
+        payload: dict[str, Any],
+        *,
+        screen_rgb: np.ndarray | None = None,
+        timeout_sec: float = 1.8,
+    ) -> dict[str, Any] | None:
         req_payload = dict(payload)
         req_payload["request_decision"] = True
         if req_payload.get("wait_ms") is None:
@@ -481,10 +572,36 @@ class PredictorBridgeClient:
                     self._last_sent_ts = time.monotonic()
                     dec = data.get("decision")
                     if isinstance(dec, dict) and dec.get("ready"):
+                        dec_out = dict(dec)
+                        server_age_sec = self._extract_server_age_sec(dec_out)
+                        age_now = (
+                            self.get_decision_age_sec()
+                            if self.last_decision_ts > 0.0
+                            else server_age_sec
+                        )
+                        eff_age = max(server_age_sec, age_now if (is_busy or dec_out.get("stale")) else server_age_sec)
                         self.last_status = "busy" if is_busy else "ok"
-                        if is_busy and dec.get("stale"):
+                        if is_busy:
+                            # 服务端 busy 时严禁发起新交易，且不得刷新决策年龄
+                            dec_out["busy"] = True
+                            dec_out["stale"] = True
+                            dec_out["trade_allowed"] = False
+                            dec_out["trade_block_reason"] = str(
+                                dec_out.get("trade_block_reason") or "server_busy_no_new_trade"
+                            )
+                            dec_out["decision_age_ms"] = round(eff_age * 1000.0)
                             self.last_cache_reused = True
-                        return dec
+                            if eff_age > 3.0:
+                                return None
+                            return dec_out
+                        if dec_out.get("stale") or server_age_sec > 3.0:
+                            dec_out["stale"] = True
+                            dec_out["trade_allowed"] = False
+                            dec_out["trade_block_reason"] = str(
+                                dec_out.get("trade_block_reason") or "server_stale_decision"
+                            )
+                            dec_out["decision_age_ms"] = round(server_age_sec * 1000.0)
+                        return dec_out
                     if is_busy:
                         self.last_status = "busy"
                         cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
@@ -506,7 +623,7 @@ class PredictorBridgeClient:
                 self.requires_activation = False
                 self.last_status = "http_error"
             elif _is_timeout_error(exc):
-                # 单次或偶发超时绝不置 is_online=False，优先复用 3s 内同回合缓存
+                # 单次或偶发超时绝不置 is_online=False，仅返回只读 stale 缓存（严禁新交易）
                 self.last_busy = True
                 self.last_status = "timeout"
                 cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
@@ -516,6 +633,38 @@ class PredictorBridgeClient:
             else:
                 self._record_connection_failure()
         return None
+
+    def submit_decision_latest_wins(
+        self,
+        payload: dict[str, Any],
+        *,
+        screen_rgb: np.ndarray | None = None,
+        timeout_sec: float = 1.8,
+    ) -> bool:
+        """非阻塞 latest-wins 决策提交：每个 session 最多 1 个在途请求，后续更新覆盖待发槽位。"""
+        with self._async_dec_lock:
+            if self._async_dec_inflight:
+                self._async_dec_pending = (dict(payload), screen_rgb, float(timeout_sec))
+                return False
+            self._async_dec_inflight = True
+            first_item = (dict(payload), screen_rgb, float(timeout_sec))
+
+        def _drain() -> None:
+            cur: tuple[dict[str, Any], np.ndarray | None, float] | None = first_item
+            while cur is not None:
+                p, frame, tout = cur
+                try:
+                    self.request_decision(p, screen_rgb=frame, timeout_sec=tout)
+                except Exception:
+                    pass
+                with self._async_dec_lock:
+                    cur = self._async_dec_pending
+                    self._async_dec_pending = None
+                    if cur is None:
+                        self._async_dec_inflight = False
+
+        threading.Thread(target=_drain, daemon=True).start()
+        return True
 
     def warmup(
         self,
@@ -535,44 +684,62 @@ class PredictorBridgeClient:
         screen_rgb: np.ndarray | None = None,
         force: bool = False,
     ) -> None:
-        """非阻塞异步推送采信锚点（结算强制发送可携带截屏供预测器解析 12×10 复盘盘面）。"""
+        """非阻塞异步推送采信锚点（单在途 latest-wins，严禁堆积并发线程）。"""
         now = time.monotonic()
-        if not force and (self._inflight or (now - self._last_sent_ts < self.min_interval_sec)):
-            return
-        self._last_sent_ts = now
-        self._inflight = True
+        with self._push_lock:
+            if not force and not self._inflight and (now - self._last_sent_ts < self.min_interval_sec):
+                return
         req_payload = dict(payload)
         if screen_rgb is not None:
             b64 = encode_frame_jpeg_b64(screen_rgb)
             if b64:
                 req_payload["frame_jpeg_b64"] = b64
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+        req_timeout = 1.8 if force else 0.8
 
-        def _worker() -> None:
-            try:
-                req = urllib.request.Request(
-                    self.url,
-                    data=body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=1.8 if force else 0.8) as resp:
-                    raw = resp.read().decode("utf-8", errors="ignore")
-                    if raw:
-                        self.requires_activation = False
+        with self._push_lock:
+            if self._inflight:
+                # 已有 1 个在途请求：覆盖待发槽位（latest-wins），不新起线程
+                self._pending_push = (body, req_timeout)
+                return
+            self._last_sent_ts = now
+            self._inflight = True
+
+        def _worker(initial_body: bytes, initial_timeout: float) -> None:
+            cur_body: bytes | None = initial_body
+            cur_timeout = initial_timeout
+            while cur_body is not None:
+                try:
+                    req = urllib.request.Request(
+                        self.url,
+                        data=cur_body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=cur_timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="ignore")
+                        if raw:
+                            self.requires_activation = False
+                            self._consecutive_conn_failures = 0
+                            self.apply_server_feedback(json.loads(raw))
+                except Exception as exc:
+                    if _is_activation_error(exc):
+                        self.is_online = True
+                        self.requires_activation = True
                         self._consecutive_conn_failures = 0
-                        self.apply_server_feedback(json.loads(raw))
-            except Exception as exc:
-                if _is_activation_error(exc):
-                    self.is_online = True
-                    self.requires_activation = True
-                    self._consecutive_conn_failures = 0
-                elif isinstance(exc, urllib.error.HTTPError):
-                    self.is_online = False
-                    self.requires_activation = False
-                elif not _is_timeout_error(exc):
-                    self._record_connection_failure()
-            finally:
-                self._inflight = False
+                    elif isinstance(exc, urllib.error.HTTPError):
+                        self.is_online = False
+                        self.requires_activation = False
+                    elif not _is_timeout_error(exc):
+                        self._record_connection_failure()
+                with self._push_lock:
+                    pending = self._pending_push
+                    self._pending_push = None
+                    if pending is None:
+                        self._inflight = False
+                        cur_body = None
+                    else:
+                        self._last_sent_ts = time.monotonic()
+                        cur_body, cur_timeout = pending
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, args=(body, req_timeout), daemon=True).start()

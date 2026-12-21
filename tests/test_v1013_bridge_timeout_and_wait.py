@@ -257,10 +257,26 @@ def test_v1013_final_bid_pre_click_countdown_and_screen_recheck_aborts(monkeypat
     assert "离开终局" in r_abort_left.status
     assert clicks == []
 
-    # Case C: 二次复核仍为有效倒计时 "2" 且仍在终局 -> 正常执行点击
+    # Case C: 二次复核仍为有效倒计时 "2"、最高价未变且草稿金额 == 550,000 <= 1,800,000 -> 正常执行点击
+    from auction_afk.const import (
+        ROI_COUNTDOWN_1080,
+        ROI_FINAL_TOP1_BID_1080,
+        ROI_MY_PENDING_BID_1080,
+    )
+
     app._decision_gate.reset()
-    app._ocr_single_line = lambda _rect: "2"
-    app._ocr_roi = lambda _rect=None: (["最低出价", "确认出价"], {})
+
+    def _single_line_ok(rect):
+        if rect == ROI_COUNTDOWN_1080:
+            return "2"
+        if rect == ROI_FINAL_TOP1_BID_1080:
+            return "300,000"
+        if rect == ROI_MY_PENDING_BID_1080:
+            return "550,000"
+        return ""
+
+    app._ocr_single_line = _single_line_ok
+    app._ocr_roi = lambda _rect=None, **_kw: (["最低出价", "确认出价"], {})
     r_ok = app.final_bid_decision()
     assert r_ok.kind == "wait"
     assert r_ok.status == "已提交出价"
@@ -526,11 +542,21 @@ def test_v1013_lobby_balance_delta_reconciles_bogus_settlement_ocr_and_summary(m
     assert "+102.9万" in report
     assert "-438" not in report
 
-    # 4) 在线桥接时可读取 /api/telemetry/summary 权威 my_profit 校验
+    # 4) 在线桥接时仅采信严格匹配 (plugin_session_id, plugin_match_seq > 0) 的 /api/telemetry/summary，拒绝无身份旧局串账
     app.config.enable_predictor_bridge = True
     app._bridge.is_online = True
     app._bridge.last_settlement_info = None
     app._bridge.fetch_telemetry_summary = lambda timeout_sec=0.5: {"last_my_profit": 285_000}
+    assert app._resolve_authoritative_settlement_profit(st_anim_bad) == st_anim_bad.net_delta
+
+    app._bridge.fetch_telemetry_summary = lambda timeout_sec=0.5: {
+        "last_my_profit": 285_000,
+        "last_match": {
+            "plugin_session_id": app._plugin_session_id,
+            "plugin_match_seq": app._match_seq,
+            "my_profit": 285_000,
+        },
+    }
     assert app._resolve_authoritative_settlement_profit(st_anim_bad) == 285_000
 
 

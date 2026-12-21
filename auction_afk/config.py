@@ -193,6 +193,15 @@ class AuctionAfkConfig(ApplicationConfig):
         self.update("max_clue_auction_cost", max(0, int(new_value)))
 
     @property
+    def max_match_clue_spend(self) -> int:
+        """单局线索总花费可选风控上限（默认 0，不设硬上限，由预测器 EVSI 自动控制）。"""
+        return max(0, int(self.get("max_match_clue_spend", 0)))
+
+    @max_match_clue_spend.setter
+    def max_match_clue_spend(self, new_value: int) -> None:
+        self.update("max_match_clue_spend", max(0, int(new_value)))
+
+    @property
     def max_final_bid_cap(self) -> int:
         """终局拍卖硬封顶保护线（默认 0，不设硬上限，由预测器动态控制）。"""
         return max(0, int(self.get("max_final_bid_cap", 0)))
