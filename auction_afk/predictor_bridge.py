@@ -601,6 +601,22 @@ class PredictorBridgeClient:
                                 dec_out.get("trade_block_reason") or "server_stale_decision"
                             )
                             dec_out["decision_age_ms"] = round(server_age_sec * 1000.0)
+                        # v1.0.16 #22: lock_guard_status 处于 rejected / needs_consensus 时客户端同步强制失败关闭
+                        lg_status = ""
+                        for sub in (dec_out, dec_out.get("prediction"), dec_out.get("final_bid")):
+                            if isinstance(sub, dict):
+                                raw_lg = str(sub.get("lock_guard_status") or "").strip().lower()
+                                if raw_lg == "rejected":
+                                    lg_status = "rejected"
+                                    break
+                                if raw_lg == "needs_consensus" and not lg_status:
+                                    lg_status = "needs_consensus"
+                        if lg_status in ("rejected", "needs_consensus"):
+                            dec_out["trade_allowed"] = False
+                            dec_out["trade_block_reason"] = str(
+                                dec_out.get("trade_block_reason")
+                                or f"lock_guard_status={lg_status}"
+                            )
                         return dec_out
                     if is_busy:
                         self.last_status = "busy"

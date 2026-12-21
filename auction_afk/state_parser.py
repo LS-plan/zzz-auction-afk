@@ -57,10 +57,77 @@ def is_decision_stale_or_busy(decision: dict[str, Any] | None) -> bool:
     )
 
 
+# 结算画面各场次盲盒实值合理下界（拦截滚动计数器中段读数如 2.6万 / 7.4万）
+SETTLEMENT_MIN_PLAUSIBLE_VALUE: dict[str, int] = {
+    "public": 10_000,
+    "upstart": 50_000,
+    "tycoon": 100_000,
+}
+
+# #22 锁守门控阻塞状态集合（失败关闭：强制禁止新增交易）
+LOCK_GUARD_BLOCKED_STATUSES: frozenset[str] = frozenset({"rejected", "needs_consensus"})
+
+
+def is_plausible_settlement_value(actual_value: int | None, arena: str = "upstart") -> bool:
+    """校验结算盲盒实值是否处于对应场次合理区间（拦截 0 或动画期极小误读）。"""
+    if actual_value is None:
+        return False
+    try:
+        val = int(actual_value)
+    except (TypeError, ValueError):
+        return False
+    canon = canonical_arena_key(arena)
+    min_val = SETTLEMENT_MIN_PLAUSIBLE_VALUE.get(canon, 50_000)
+    max_val = (
+        20_000_000
+        if canon == "public"
+        else (100_000_000 if canon == "upstart" else 200_000_000)
+    )
+    return min_val <= val <= max_val
+
+
+def _extract_blocked_lock_guard_status(decision: dict[str, Any]) -> str | None:
+    """提取决策字典中命中 #22 失败关闭门控的 lock_guard_status（rejected 优先于 needs_consensus）。"""
+    containers: list[dict[str, Any]] = [decision]
+    for key in ("prediction", "final_bid", "clue_buy", "clue_auction"):
+        sub = decision.get(key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    found_needs_consensus = False
+    for obj in containers:
+        for field in ("lock_guard_status", "box_clue_guard_status"):
+            raw = obj.get(field)
+            if raw is None or isinstance(raw, bool):
+                continue
+            norm = str(raw).strip().lower()
+            if norm == "rejected":
+                return "rejected"
+            if norm == "needs_consensus":
+                found_needs_consensus = True
+    return "needs_consensus" if found_needs_consensus else None
+
+
 def is_decision_trade_blocked(decision: dict[str, Any] | None) -> tuple[bool, str]:
-    """端到端交易许可闸门（4B）：显式 trade_allowed=False 或 bounds_only 强制禁止任何新增交易。"""
+    """端到端交易许可闸门（4B + #22 lock_guard）：显式 trade_allowed=False、bounds_only 或锁守阻塞强制禁止任何新增交易。"""
     if not isinstance(decision, dict):
         return False, ""
+    lg_blocked = _extract_blocked_lock_guard_status(decision)
+    if lg_blocked in LOCK_GUARD_BLOCKED_STATUSES:
+        pred_sub = decision.get("prediction") if isinstance(decision.get("prediction"), dict) else {}
+        fb_sub = decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else {}
+        default_msg = (
+            "预测器触发盒级线索/极端高估熔断(lock_guard_status=rejected)，禁止交易"
+            if lg_blocked == "rejected"
+            else "预测器高价值识别待多帧共识(lock_guard_status=needs_consensus)，禁止交易"
+        )
+        reason = str(
+            decision.get("trade_block_reason")
+            or pred_sub.get("trade_block_reason")
+            or fb_sub.get("trade_block_reason")
+            or fb_sub.get("stop_reason")
+            or default_msg
+        )
+        return True, reason
     if decision.get("trade_allowed") is False:
         reason = str(
             decision.get("trade_block_reason")
@@ -1936,27 +2003,354 @@ def plan_next_instruction(
     )
 
 
-def parse_settlement_snapshot(ocr_texts: list[str]) -> SettlementSnapshot:
-    """解析开箱结算画面信息（3C.5：精确整数分红 D = max(0, winner_cost - actual_val) // 4，不依赖「焉知非福」标题）。"""
-    joined = " ".join(ocr_texts)
+def _parse_signed_settlement_value(raw_text: str) -> tuple[int | None, int | None]:
+    """解析结算页带符号金额，返回 (abs_value, explicit_sign: +1/-1/None)。"""
+    cleaned = str(raw_text).strip().replace("−", "-").replace("—", "-").replace("–", "-")
+    if not cleaned:
+        return None, None
+    m = re.search(r"([+-])?\s*(\d[\d,\.]*\s*[kKmM万]?)", cleaned)
+    if not m:
+        return None, None
+    sign_ch = m.group(1)
+    mag = parse_currency_value(m.group(2))
+    if mag is None:
+        return None, None
+    explicit_sign = 1 if sign_ch == "+" else (-1 if sign_ch == "-" else None)
+    return abs(int(mag)), explicit_sign
 
-    actual_val = 0
-    m_val = re.search(r"盲盒价值[^\d]*(\d[\d,\.]*\s*[kKmM万]?)", joined)
-    if m_val:
-        actual_val = parse_currency_value(m_val.group(1)) or 0
 
-    winner_cost = 0
-    m_cost = re.search(r"获拍者花费[^\d]*(\d[\d,\.]*\s*[kKmM万]?)", joined)
-    if m_cost:
-        winner_cost = parse_currency_value(m_cost.group(1)) or 0
+def _extract_ocr_center_xy(res: Any) -> tuple[float, float] | None:
+    c = getattr(res, "center", None)
+    if c is None:
+        return None
+    if hasattr(c, "x") and hasattr(c, "y"):
+        return float(c.x), float(c.y)
+    if isinstance(c, (tuple, list)) and len(c) >= 2:
+        return float(c[0]), float(c[1])
+    return None
+
+
+def _sanitize_settlement_net_delta(
+    *,
+    won: bool,
+    actual_val: int,
+    winner_cost: int,
+    net_delta: int,
+    dividend_triggered: bool,
+    arena: str = "upstart",
+) -> int:
+    """对结算净盈亏执行物理合理性校验，拦截误抓获拍者亏空或他席盈亏。"""
+    canon = canonical_arena_key(arena)
+    entry_fee = ARENA_ENTRY_FEES.get(canon, 0)
+    if won:
+        if actual_val > 0 and winner_cost > 0:
+            gross = actual_val - winner_cost
+            max_cost_pad = max(500_000, entry_fee + 500_000)
+            if (
+                net_delta == 0
+                or net_delta > gross + 50_000
+                or net_delta < gross - max_cost_pad
+            ):
+                return gross
+        return net_delta
+
+    # 败方绝不按获拍者「真值 - 成交价」计算净盈亏（防止动画期/误读把获拍者亏损当成本人 -438万/-621万）
+    if (
+        winner_cost > 0
+        and actual_val > 0
+        and net_delta == (actual_val - winner_cost)
+        and abs(net_delta) > 500_000
+    ):
+        return 0
+    if net_delta < -1_500_000:
+        return 0
+    if (
+        net_delta > 0
+        and not dividend_triggered
+        and actual_val > 0
+        and winner_cost > 0
+        and compute_exact_dividend(actual_val, winner_cost) == 0
+    ):
+        return 0
+    return net_delta
+
+
+def parse_settlement_snapshot_from_ocr_map(
+    ocr_map: dict[str, Any],
+    frame_shape: tuple[int, ...] = (1080, 1920),
+    arena: str = "upstart",
+) -> SettlementSnapshot:
+    """基于经验证的 720p 空间 ROI 坐标解析结算画面，严格隔离 1P 净盈亏与 2P/3P/4P 及无关数值框。
+
+    720p 基准坐标系（对齐 zzz-auction-predictor vision.py:4430-4639）：
+    - 顶部胜负横幅：x=480..770, y=90..185
+    - 盲盒价值：x=265..425, y=312..365
+    - 获拍者花费：x=425..565, y=312..365
+    - 获拍者收益：x=320..520, y=375..425
+    - 左下 3 位未获拍者（1P/2P/3P/4P）：y=470..548，3 列 x in [270..372], [372..466], [466..565]
+      （未获拍时 1P 固定位于第 0 列，绝不误抓 2P/3P/4P 或获拍者亏损）。
+    """
+    if not ocr_map:
+        return SettlementSnapshot(
+            won=False,
+            dividend_triggered=False,
+            actual_value=0,
+            winner_cost=0,
+            net_delta=0,
+        )
+
+    img_h = int(frame_shape[0]) if len(frame_shape) >= 2 and int(frame_shape[0]) > 0 else 1080
+    img_w = int(frame_shape[1]) if len(frame_shape) >= 2 and int(frame_shape[1]) > 0 else 1920
+    sx = 1280.0 / float(img_w)
+    sy = 720.0 / float(img_h)
+
+    items: list[tuple[float, float, str]] = []
+    raw_texts: list[str] = []
+    for text, mrl in ocr_map.items():
+        clean = str(text).strip()
+        if not clean:
+            continue
+        raw_texts.append(clean)
+        if mrl is None:
+            continue
+        results = getattr(mrl, "results", None)
+        if not results:
+            max_r = getattr(mrl, "max", None)
+            results = [max_r] if max_r is not None else []
+        for res in results:
+            xy = _extract_ocr_center_xy(res)
+            if xy is None:
+                continue
+            items.append((xy[0] * sx, xy[1] * sy, clean))
+
+    # 若调用方仅提供无坐标框的桩字典（如单元测试 {text: None}），平滑回退到文本解析
+    if not items:
+        return parse_settlement_snapshot(raw_texts, arena=arena)
+
+    joined_all = " ".join(t for _, _, t in items)
+
+    # 1. 顶部胜负横幅（x=480..770, y=90..185；若未扫到再放宽至 y<=210）
+    banner_lost_keys = (
+        "失之交臂",
+        "遗憾离场",
+        "空手而归",
+        "未获拍",
+        "焉知非福",
+        "LOST",
+        "IOST",
+        "1OST",
+        "L0ST",
+        "惜败",
+    )
+    banner_won_keys = (
+        "满载而归",
+        "血本无归",
+        "高价接盘",
+        "WON",
+        "W0N",
+        "一举拿下",
+        "恭喜",
+    )
+    banner_txt = " ".join(
+        t for x, y, t in items if 480.0 <= x <= 770.0 and 90.0 <= y <= 185.0
+    ).upper()
+    if not banner_txt:
+        banner_txt = " ".join(
+            t for x, y, t in items if 420.0 <= x <= 840.0 and 60.0 <= y <= 210.0
+        ).upper()
+    banner_lost = any(k in banner_txt for k in banner_lost_keys)
+    banner_won = any(k in banner_txt for k in banner_won_keys)
+
+    # 2. 盲盒价值（x=265..425, y=312..365）与获拍者花费（x=425..565, y=312..365）
+    actual_candidates: list[tuple[float, int]] = []
+    cost_candidates: list[tuple[float, int]] = []
+    for x, y, t in items:
+        t_norm = t.strip()
+        if not t_norm or t_norm.startswith(("+", "-", "−", "—", "–")):
+            continue
+        if 312.0 <= y <= 365.0:
+            if 265.0 <= x <= 425.0:
+                stripped = re.sub(r"^盲盒价值[:：\s]*", "", t_norm).strip()
+                val = parse_currency_value(stripped) if stripped else None
+                if val is not None and 1_000 <= val <= 200_000_000:
+                    actual_candidates.append((abs(y - 338.0), int(val)))
+            elif 425.0 < x <= 565.0:
+                stripped = re.sub(r"^获拍者花费[:：\s]*", "", t_norm).strip()
+                val = parse_currency_value(stripped) if stripped else None
+                if val is not None and 1_000 <= val <= 200_000_000:
+                    cost_candidates.append((abs(y - 338.0), int(val)))
+        # 兼容标签与数值合并在同一个 OCR 框中（中心 y 可能略高于 312）
+        elif 285.0 <= y < 312.0:
+            if 250.0 <= x <= 440.0 and "盲盒价值" in t_norm:
+                m_inline = re.search(r"盲盒价值[:：\s]*(\d[\d,\.]*\s*[kKmM万]?)", t_norm)
+                val = parse_currency_value(m_inline.group(1)) if m_inline else None
+                if val is not None and 1_000 <= val <= 200_000_000:
+                    actual_candidates.append((abs(y - 338.0) + 10.0, int(val)))
+            elif 415.0 <= x <= 575.0 and "获拍者花费" in t_norm:
+                m_inline = re.search(r"获拍者花费[:：\s]*(\d[\d,\.]*\s*[kKmM万]?)", t_norm)
+                val = parse_currency_value(m_inline.group(1)) if m_inline else None
+                if val is not None and 1_000 <= val <= 200_000_000:
+                    cost_candidates.append((abs(y - 338.0) + 10.0, int(val)))
+
+    actual_val = min(actual_candidates, key=lambda pair: (pair[0], -pair[1]))[1] if actual_candidates else 0
+    winner_cost = min(cost_candidates, key=lambda pair: (pair[0], -pair[1]))[1] if cost_candidates else 0
+
+    # 3. 获拍者收益（x=320..520, y=375..425）
+    winner_profit: int | None = None
+    for x, y, t in sorted(items, key=lambda e: (abs(e[1] - 399.0), e[0])):
+        if 320.0 <= x <= 520.0 and 375.0 <= y <= 425.0:
+            mag, exp_sign = _parse_signed_settlement_value(t)
+            if mag is not None:
+                if exp_sign is not None:
+                    sign = exp_sign
+                elif actual_val > 0 and winner_cost > 0:
+                    sign = -1 if actual_val < winner_cost else 1
+                else:
+                    sign = 1
+                winner_profit = sign * mag
+                break
+    if winner_profit is None and actual_val > 0 and winner_cost > 0:
+        winner_profit = actual_val - winner_cost
+
+    # 4. 左下 3 位未获拍者（y=470..548，3 列升序，1P 未获拍时固定在 col 0）
+    cols: tuple[tuple[float, float], ...] = ((270.0, 372.0), (372.0, 466.0), (466.0, 565.0))
+    non_winners: dict[str, int | None] = {}
+    col_records: list[dict[str, Any]] = []
+    for col_idx, (cx0, cx1) in enumerate(cols):
+        seat: str | None = None
+        pnl_val: int | None = None
+        for x, y, t in sorted(items, key=lambda e: (e[1], e[0])):
+            if not (cx0 <= x <= cx1 and 470.0 <= y <= 548.0):
+                continue
+            m_seat = re.search(r"([1-4Il])\s*[Pp]", t)
+            if m_seat and y <= 512.0:
+                ch = m_seat.group(1)
+                seat = "1P" if ch in ("1", "I", "l") else f"{ch}P"
+                tail = t[m_seat.end() :].strip()
+                if tail and pnl_val is None:
+                    mag, exp_sign = _parse_signed_settlement_value(tail)
+                    if mag is not None:
+                        pnl_val = (exp_sign if exp_sign is not None else -1) * mag
+                continue
+            if y >= 500.0 and pnl_val is None:
+                mag, exp_sign = _parse_signed_settlement_value(t)
+                if mag is not None:
+                    sign = exp_sign if exp_sign is not None else -1
+                    pnl_val = sign * mag
+        col_records.append({"col_idx": col_idx, "seat": seat, "pnl_val": pnl_val})
+        if seat is not None:
+            non_winners[seat] = pnl_val
+
+    # 5. 1P 锚定胜负与本人净盈亏归属（对齐 vision.py:4582-4638）
+    col0 = col_records[0] if col_records else {"seat": None, "pnl_val": None}
+    col1_seat = col_records[1]["seat"] if len(col_records) > 1 else None
+    col2_seat = col_records[2]["seat"] if len(col_records) > 2 else None
+    cols12_are_rivals = (
+        col1_seat in ("2P", "3P", "4P")
+        and col2_seat in ("2P", "3P", "4P")
+        and col1_seat != col2_seat
+    )
+    if banner_lost and not banner_won:
+        my_won = False
+        if "1P" not in non_winners and col0["seat"] in (None, "1P") and col0["pnl_val"] is not None:
+            non_winners["1P"] = col0["pnl_val"]
+        my_net_profit = non_winners.get("1P")
+    elif "1P" in non_winners:
+        my_won = False
+        my_net_profit = non_winners.get("1P")
+    elif cols12_are_rivals and col0["seat"] is None and col0["pnl_val"] is not None and not banner_won:
+        my_won = False
+        non_winners["1P"] = col0["pnl_val"]
+        my_net_profit = col0["pnl_val"]
+    elif (
+        (len(non_winners) == 3 and set(non_winners.keys()) == {"2P", "3P", "4P"})
+        or (banner_won and not banner_lost)
+    ):
+        my_won = True
+        my_net_profit = winner_profit
+    else:
+        my_won = False
+        my_net_profit = non_winners.get("1P")
+
+    raw_net_delta = int(my_net_profit) if my_net_profit is not None else 0
+    div_amount = compute_exact_dividend(actual_val, winner_cost)
+    dividend = (not my_won) and (
+        (div_amount > 0)
+        or ("焉知非福" in joined_all)
+        or (winner_cost == 0 and actual_val == 0 and raw_net_delta > 0)
+    )
+    net_delta = _sanitize_settlement_net_delta(
+        won=my_won,
+        actual_val=actual_val,
+        winner_cost=winner_cost,
+        net_delta=raw_net_delta,
+        dividend_triggered=dividend,
+        arena=arena,
+    )
+    return SettlementSnapshot(
+        won=my_won,
+        dividend_triggered=dividend,
+        actual_value=actual_val,
+        winner_cost=winner_cost,
+        net_delta=net_delta,
+    )
+
+
+def parse_settlement_snapshot(
+    ocr_texts: list[str],
+    arena: str = "upstart",
+) -> SettlementSnapshot:
+    """解析开箱结算画面信息（纯文本兼容模式；3C.5 精确整数分红 + 防跨盒误抓护栏）。"""
+    cleaned_tokens = [str(t).strip() for t in ocr_texts if str(t).strip()]
+    joined = " ".join(cleaned_tokens)
+
+    def _extract_labeled_unsigned_value(label: str) -> int:
+        # 1) 优先逐 token 紧邻匹配（标签同行数值或紧随其后的纯数值 token），避免跨过其他标签抓错框
+        for idx, tok in enumerate(cleaned_tokens):
+            if label in tok:
+                tail = tok.split(label, 1)[1].strip()
+                m_inline = re.match(r"^[:：\s]*(\d[\d,\.]*\s*[kKmM万]?)", tail)
+                if m_inline:
+                    v = parse_currency_value(m_inline.group(1))
+                    if v is not None and v >= 1_000:
+                        return int(v)
+                if not tail and idx + 1 < len(cleaned_tokens):
+                    nxt = cleaned_tokens[idx + 1]
+                    if not nxt.startswith(("+", "-", "−", "—", "–")) and re.fullmatch(
+                        r"\d[\d,\.]*\s*[kKmM万]?", nxt
+                    ):
+                        v = parse_currency_value(nxt)
+                        if v is not None and v >= 1_000:
+                            return int(v)
+        # 2) 仅允许标签与数值间无其他中文/席位标签的紧凑匹配
+        m_compact = re.search(rf"{label}[:：\s]*(\d[\d,\.]*\s*[kKmM万]?)", joined)
+        if m_compact:
+            v = parse_currency_value(m_compact.group(1))
+            if v is not None and v >= 1_000:
+                return int(v)
+        return 0
+
+    actual_val = _extract_labeled_unsigned_value("盲盒价值")
+    winner_cost = _extract_labeled_unsigned_value("获拍者花费")
+
+    lost_hit = any(k in joined for k in ("BID LOST", "BID IOST", "BID 1OST", "失之交臂", "焉知非福"))
+    won_hit = any(k in joined for k in ("满载而归", "BID WON", "血本无归", "高价接盘", "拍下", "恭喜获得"))
 
     net_delta = 0
-    m_net = re.search(r"([+-]\s*\d[\d,\.]*\s*[kKmM万]?)", joined)
-    if m_net:
-        net_delta = parse_currency_value(m_net.group(1)) or 0
+    # 败方优先匹配显式 1P 后的带符号盈亏，避免误抓 2P/3P/4P 或获拍者亏损
+    if lost_hit and not won_hit:
+        m_1p = re.search(r"(?<!\d)1\s*[Pp][:：\s]*([+\-−—–]\s*\d[\d,\.]*\s*[kKmM万]?)", joined)
+        if m_1p:
+            mag, exp_sign = _parse_signed_settlement_value(m_1p.group(1))
+            if mag is not None:
+                net_delta = (exp_sign if exp_sign is not None else -1) * mag
+    if net_delta == 0:
+        m_net = re.search(r"([+\-−—–]\s*\d[\d,\.]*\s*[kKmM万]?)", joined)
+        if m_net:
+            mag, exp_sign = _parse_signed_settlement_value(m_net.group(1))
+            if mag is not None:
+                net_delta = (exp_sign if exp_sign is not None else 1) * mag
 
-    lost_hit = any(k in joined for k in ("BID LOST", "BID IOST", "失之交臂", "焉知非福"))
-    won_hit = any(k in joined for k in ("满载而归", "BID WON", "血本无归", "高价接盘", "拍下", "恭喜获得"))
     won = (not lost_hit) and (
         won_hit
         or (
@@ -1974,12 +2368,14 @@ def parse_settlement_snapshot(ocr_texts: list[str]) -> SettlementSnapshot:
         or (winner_cost == 0 and actual_val == 0 and net_delta > 0)
     )
 
-    # 败方绝不按获拍者「真值 - 成交价」计算净盈亏（防止动画期/误读把获拍者亏损当成本人 -438万）
-    if not won:
-        if winner_cost > 0 and actual_val > 0 and net_delta == (actual_val - winner_cost) and abs(net_delta) > 500_000:
-            net_delta = 0
-        elif net_delta < -1_500_000:
-            net_delta = 0
+    net_delta = _sanitize_settlement_net_delta(
+        won=won,
+        actual_val=actual_val,
+        winner_cost=winner_cost,
+        net_delta=net_delta,
+        dividend_triggered=dividend,
+        arena=arena,
+    )
 
     return SettlementSnapshot(
         won=won,
