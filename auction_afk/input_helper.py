@@ -105,7 +105,7 @@ def _resolve_verified_client_pos(
     client_w, client_h = 0, 0
     try:
         rect = win32gui.GetClientRect(hwnd)
-        if isinstance(rect, (tuple, list)) and len(rect) == 4:
+        if isinstance(rect, tuple | list) and len(rect) == 4:
             client_w = int(rect[2]) - int(rect[0])
             client_h = int(rect[3]) - int(rect[1])
     except Exception:
@@ -116,7 +116,7 @@ def _resolve_verified_client_pos(
         if client_w == 0 and client_h == 0:
             try:
                 rect = win32gui.GetClientRect(hwnd)
-                if isinstance(rect, (tuple, list)) and len(rect) == 4 and (int(rect[2]) - int(rect[0]) <= 0 or int(rect[3]) - int(rect[1]) <= 0):
+                if isinstance(rect, tuple | list) and len(rect) == 4 and (int(rect[2]) - int(rect[0]) <= 0 or int(rect[3]) - int(rect[1]) <= 0):
                     log.warning(
                         f"[拍卖挂机][CLICK] 客户区尺寸无效({client_w}x{client_h})，取消虚拟点击 target={target_label}"
                     )

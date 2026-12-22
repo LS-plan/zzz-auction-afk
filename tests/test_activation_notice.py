@@ -13,7 +13,10 @@ import pytest
 PLUGIN_REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_REPO))
 
-from auction_afk.predictor_bridge import ACTIVATION_HINT, PredictorBridgeClient  # noqa: E402
+from auction_afk.predictor_bridge import (  # noqa: E402
+    ACTIVATION_HINT,
+    PredictorBridgeClient,
+)
 
 
 def _serve(health: dict, bridge_status: int, bridge_body: dict):

@@ -2256,7 +2256,7 @@ def _extract_ocr_center_xy(res: Any) -> tuple[float, float] | None:
         return None
     if hasattr(c, "x") and hasattr(c, "y"):
         return float(c.x), float(c.y)
-    if isinstance(c, (tuple, list)) and len(c) >= 2:
+    if isinstance(c, tuple | list) and len(c) >= 2:
         return float(c[0]), float(c[1])
     return None
 

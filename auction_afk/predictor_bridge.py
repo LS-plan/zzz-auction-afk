@@ -142,11 +142,11 @@ def _is_activation_error(exc: BaseException) -> bool:
 
 def _is_timeout_error(exc: BaseException) -> bool:
     """判断异常是否为瞬时超时（socket.timeout / TimeoutError），绝不等同于预测器离线。"""
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, TimeoutError | socket.timeout):
         return True
     if isinstance(exc, urllib.error.URLError):
         reason = getattr(exc, "reason", None)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+        if isinstance(reason, TimeoutError | socket.timeout):
             return True
         if reason is not None and "timed out" in str(reason).lower():
             return True

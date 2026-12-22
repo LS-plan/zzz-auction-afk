@@ -234,7 +234,7 @@ def resolve_authoritative_settlement_fields(
     def _extract_int(src: dict[str, Any], keys: tuple[str, ...]) -> int | None:
         for k in keys:
             v = src.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, int | float) and not isinstance(v, bool):
                 return round(v)
         return None
 
