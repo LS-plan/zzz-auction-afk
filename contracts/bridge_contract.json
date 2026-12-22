@@ -12,6 +12,7 @@
       "entry_fee": 0,
       "opening_bid": 30000,
       "bid_step": 20000,
+      "quick_step": 200000,
       "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
     },
     "xingui": {
@@ -20,6 +21,7 @@
       "entry_fee": 50000,
       "opening_bid": 250000,
       "bid_step": 250000,
+      "quick_step": 1000000,
       "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
     },
     "fuhao": {
@@ -28,6 +30,7 @@
       "entry_fee": 100000,
       "opening_bid": 600000,
       "bid_step": 500000,
+      "quick_step": 2000000,
       "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
     }
   },
@@ -112,6 +115,16 @@
       },
       "kafka_status": {
         "type": ["string", "null"]
+      },
+      "kafka_seat": {
+        "type": ["string", "null"]
+      },
+      "kafka_has_bid": {
+        "type": ["boolean", "null"]
+      },
+      "kafka_last_bid": {
+        "type": ["integer", "null"],
+        "minimum": 0
       },
       "kafka_timeline": {
         "type": ["array", "null"]
