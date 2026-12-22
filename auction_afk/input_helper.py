@@ -339,14 +339,16 @@ def smart_tap_key(
     key_name: str,
     *,
     prefer_bg_virtual: bool = False,
+    press_time: float = 0.08,
 ) -> bool:
-    """前后台自适应按键（兼容 OneDragon 原生后台虚拟手柄模式，避免 KeyError）。"""
+    """前后台自适应按键（兼容 OneDragon 原生后台虚拟手柄模式，避免 KeyError 与 Unity 短按丢键）。"""
     od_bg = bool(getattr(ctx.controller, "background_mode", False))
     fg = is_game_foreground(ctx)
     key_lower = key_name.lower()
+    eff_press = max(0.05, float(press_time))
 
     if od_bg:
-        # OneDragon 后台模式启用的是虚拟手柄（Xbox/DS4），直接调用 btn_tap('f2') 会触发 KeyError
+        # OneDragon 后台模式启用的是虚拟手柄（Xbox/DS4），直接调用 btn_press('f2') 会触发 KeyError
         gamepad_action = _OD_BG_GAMEPAD_ACTION_MAP.get(key_lower)
         action_keys = getattr(ctx.controller, "gamepad_action_keys", None) or {}
         if gamepad_action and gamepad_action in action_keys:
@@ -357,7 +359,7 @@ def smart_tap_key(
             )
             if ok:
                 return True
-        if _post_virtual_key(ctx, key_name):
+        if _post_virtual_key(ctx, key_name, press_time=eff_press):
             return True
         kb = getattr(ctx.controller, "keyboard_controller", None)
         if kb is not None:
@@ -370,18 +372,29 @@ def smart_tap_key(
         return False
 
     if not fg:
-        if prefer_bg_virtual and _post_virtual_key(ctx, key_name):
+        if prefer_bg_virtual and _post_virtual_key(ctx, key_name, press_time=eff_press):
             return True
         with contextlib.suppress(Exception):
             ctx.controller.active_window()
             time.sleep(0.08)
 
     try:
-        ctx.controller.btn_tap(key_name)
-        log.info(f"[拍卖挂机][KEY] mode=OD_FG key={key_name} fg={is_game_foreground(ctx)} ok=True")
+        # Issue #1 修复：使用带 80ms 按压时长的 btn_press 防止 Unity 丢弃 0ms btn_tap（如 F2 快捷键）
+        btn_press = getattr(ctx.controller, "btn_press", None)
+        if callable(btn_press):
+            try:
+                btn_press(key_name, press_time=eff_press)
+            except TypeError:
+                btn_press(key_name)
+        else:
+            ctx.controller.btn_tap(key_name)
+        log.info(
+            f"[拍卖挂机][KEY] mode=OD_FG key={key_name} press={eff_press:.2f}s "
+            f"fg={is_game_foreground(ctx)} ok=True"
+        )
         return True
     except KeyError:
-        # 前台模式下若用户启用了手柄控制器，btn_tap 不认键盘键名，自动回退至键盘控制器或虚拟按键
+        # 前台模式下若用户启用了手柄控制器，btn_press 不认键盘键名，自动回退至键盘控制器或虚拟按键
         kb = getattr(ctx.controller, "keyboard_controller", None)
         if kb is not None:
             try:
@@ -390,4 +403,4 @@ def smart_tap_key(
                 return True
             except Exception:
                 log.warning(f"[拍卖挂机][KEY] OD_FG 键盘回退失败 key={key_name}", exc_info=True)
-        return _post_virtual_key(ctx, key_name)
+        return _post_virtual_key(ctx, key_name, press_time=eff_press)

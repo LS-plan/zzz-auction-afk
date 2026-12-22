@@ -19,7 +19,6 @@ from auction_afk.state_parser import (
     CommandType,
     FinalBidSnapshot,
     FrameObservation,
-    ShopClueCard,
     check_nicole_asset_guard,
     compute_dynamic_bid_cap,
     detect_bought_clue_this_round,
@@ -672,8 +671,8 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
 
 def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.0.16"
-    assert meta["versionCode"] >= 16
+    assert meta["version"] == "1.1.0"
+    assert meta["versionCode"] >= 17
     assert "network" in meta["risk"]
 
     fake_exe = tmp_path / "zzz-auction-server.exe"

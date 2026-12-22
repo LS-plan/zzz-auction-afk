@@ -34,10 +34,99 @@ import numpy as np
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
+PREDICTOR_RELEASES_URL = "https://github.com/Secrtect/zzz-auction-predictor/releases"
+PLUGIN_VERSION = "1.1.0"
+MIN_COMPATIBLE_PREDICTOR_VERSION = "1.0.0"
+BRIDGE_DIAG_RATE_LIMIT_SEC = 60.0
+
 ACTIVATION_HINT = (
     "预测器尚未激活：请打开预测器，把界面上的消息码发给开发者换取签名码完成激活；"
     "或在插件设置里改用不依赖预测器的策略"
 )
+BRIDGE_DIAG_NOT_STARTED_HINT = (
+    f"本地预测器未启动或连接被拒绝（127.0.0.1:8765）：请前往 {PREDICTOR_RELEASES_URL} "
+    "下载安装并启动 zzz-auction-predictor（游戏请保持 1920×1080 窗口化且勿最小化）；"
+    "当前将按公共最低价 ref_min 保底降级运行，也可在插件设置切换不依赖预测器的策略"
+)
+BRIDGE_DIAG_TIMEOUT_HINT = (
+    "本地预测器响应超时（求解繁忙而非离线）：请稍候或检查本机 CPU/GPU 负载；"
+    "当前绝不基于过期缓存发起新出价，超时过半将自动切换本地兜底"
+)
+BRIDGE_DIAG_INCOMPATIBLE_HINT = (
+    f"本地预测器与当前插件 v{PLUGIN_VERSION} 版本不兼容：请前往 {PREDICTOR_RELEASES_URL} "
+    "升级预测器与插件至匹配的 v1.1.0+ 版本"
+)
+
+
+def _parse_semver(raw: Any) -> tuple[int, int, int] | None:
+    """解析语义化版本号（如 'v1.1.0' / '1.0.16'）为 (major, minor, patch)。"""
+    if not raw or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).strip().lstrip("vV")
+    parts = cleaned.split(".")
+    if len(parts) < 2:
+        return None
+    nums: list[int] = []
+    for p in parts[:3]:
+        digits = ""
+        for ch in p:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        nums.append(int(digits))
+    while len(nums) < 3:
+        nums.append(0)
+    return nums[0], nums[1], nums[2]
+
+
+def check_predictor_compatibility(health: dict[str, Any] | None) -> tuple[bool, str]:
+    """校验预测器健康检查响应是否与当前插件版本兼容。"""
+    if not isinstance(health, dict):
+        return True, ""
+    if health.get("bridge_compatible") is False:
+        reason = str(health.get("incompatible_reason") or "服务端声明桥接协议不兼容")
+        return False, reason
+    remote_ver = health.get("version") or health.get("app_version")
+    parsed_remote = _parse_semver(remote_ver)
+    min_pred = _parse_semver(MIN_COMPATIBLE_PREDICTOR_VERSION)
+    if parsed_remote is not None and min_pred is not None and parsed_remote < min_pred:
+        return False, f"预测器版本 {remote_ver} 低于最低兼容要求 {MIN_COMPATIBLE_PREDICTOR_VERSION}"
+    min_plugin = health.get("min_plugin_version") or health.get("min_afk_version")
+    parsed_min_plugin = _parse_semver(min_plugin)
+    cur_plugin = _parse_semver(PLUGIN_VERSION)
+    if parsed_min_plugin is not None and cur_plugin is not None and cur_plugin < parsed_min_plugin:
+        return False, f"插件版本 {PLUGIN_VERSION} 低于预测器要求的最低插件版本 {min_plugin}"
+    return True, ""
+
+
+def _extract_predictor_timeout_alert(
+    data: dict[str, Any],
+    dec: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """从预测器响应或决策子块中提取 50% 回合无决策告警（存在且 active=True 时返回标准字典）。"""
+    containers: list[dict[str, Any]] = [data]
+    if isinstance(dec, dict):
+        containers.append(dec)
+    alert_keys = (
+        "no_decision_alert",
+        "half_round_alert",
+        "decision_timeout_alert",
+        "round_timeout_alert",
+    )
+    for obj in containers:
+        for key in alert_keys:
+            raw = obj.get(key)
+            if isinstance(raw, dict):
+                if raw.get("active") is True:
+                    return dict(raw)
+                if raw.get("active") is False:
+                    return {"active": False}
+            elif raw is True:
+                return {"active": True, "message": "预测器上报回合已过半但尚未算出建议，请准备手动操作"}
+    return None
 
 
 def _is_activation_error(exc: BaseException) -> bool:
@@ -114,6 +203,11 @@ class PredictorBridgeClient:
         self.last_settlement_hold_ms: int | None = None
         self.is_online: bool = False
         self.requires_activation: bool = False
+        self.version_incompatible: bool = False
+        self.incompatible_reason: str = ""
+        self.predictor_version: str = ""
+        self.last_error_category: str = ""
+        self.last_predictor_timeout_alert: dict[str, Any] | None = None
         self.server_needs_frame: bool | None = None
         self.last_status: str = "idle"
         self.last_busy: bool = False
@@ -129,6 +223,7 @@ class PredictorBridgeClient:
         self._async_dec_inflight: bool = False
         self._async_dec_pending: tuple[dict[str, Any], np.ndarray | None, float] | None = None
         self._spawned_proc: subprocess.Popen[Any] | None = None
+        self._diag_last_logged: dict[str, float] = {}
 
     def _discover_predictor_dir(self, configured_dir: str = "") -> Path | None:
         """定位本地 zzz-auction-predictor 项目根目录。"""
@@ -326,11 +421,61 @@ class PredictorBridgeClient:
             "hud_running": hud_running,
             "detail": detail,
             "health": health,
+            "version_incompatible": self.version_incompatible,
+            "incompatible_reason": self.incompatible_reason,
+            "error_category": self.last_error_category,
         }
+
+    def get_diagnostic_guidance(self, category: str | None = None) -> tuple[str, str]:
+        """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容」返回明确分类与可操作引导。"""
+        cat = str(category or "").strip().lower()
+        if not cat:
+            if self.requires_activation:
+                cat = "activation_required"
+            elif self.version_incompatible:
+                cat = "version_incompatible"
+            elif self.last_error_category:
+                cat = self.last_error_category
+            elif self.last_status == "timeout":
+                cat = "timeout"
+            elif not self.is_online:
+                cat = "not_started"
+        if cat == "activation_required":
+            return cat, ACTIVATION_HINT
+        if cat == "version_incompatible":
+            detail = f"（{self.incompatible_reason}）" if self.incompatible_reason else ""
+            return cat, f"{BRIDGE_DIAG_INCOMPATIBLE_HINT}{detail}"
+        if cat == "timeout":
+            return cat, BRIDGE_DIAG_TIMEOUT_HINT
+        if cat == "not_started":
+            return cat, BRIDGE_DIAG_NOT_STARTED_HINT
+        return "", ""
+
+    def should_emit_diagnostic_log(
+        self,
+        category: str,
+        *,
+        now: float | None = None,
+        rate_limit_sec: float = BRIDGE_DIAG_RATE_LIMIT_SEC,
+    ) -> tuple[bool, bool]:
+        """限频判断：返回 (should_log, is_first_occurrence)，首次全量引导、后续限频防刷屏。"""
+        cat = str(category or "").strip().lower()
+        if not cat:
+            return False, False
+        cur = time.monotonic() if now is None else float(now)
+        last_ts = self._diag_last_logged.get(cat)
+        if last_ts is None:
+            self._diag_last_logged[cat] = cur
+            return True, True
+        if (cur - last_ts) >= max(1.0, float(rate_limit_sec)):
+            self._diag_last_logged[cat] = cur
+            return True, False
+        return False, False
 
     def _record_connection_failure(self) -> None:
         """仅在连续 3 次真正连接失败（ConnectionRefused/不可达）后才判定离线。"""
         self._consecutive_conn_failures += 1
+        self.last_error_category = "not_started"
         if self._consecutive_conn_failures >= self._offline_failure_threshold:
             self.is_online = False
             self.last_status = "offline"
@@ -409,8 +554,21 @@ class PredictorBridgeClient:
                 pass
         if "needs_frame" in data:
             self.server_needs_frame = bool(data.get("needs_frame"))
+        if data.get("bridge_compatible") is False:
+            self.version_incompatible = True
+            self.incompatible_reason = str(data.get("incompatible_reason") or "服务端桥接协议不兼容")
+            self.last_error_category = "version_incompatible"
         is_busy = bool(data.get("busy"))
         dec = data.get("decision")
+        pred_alert = _extract_predictor_timeout_alert(
+            data,
+            dec if isinstance(dec, dict) else None,
+        )
+        if isinstance(pred_alert, dict):
+            if pred_alert.get("active"):
+                self.last_predictor_timeout_alert = pred_alert
+            else:
+                self.last_predictor_timeout_alert = None
         if isinstance(dec, dict) and dec.get("ready"):
             now = time.monotonic()
             server_age_sec = self._extract_server_age_sec(dec)
@@ -505,11 +663,31 @@ class PredictorBridgeClient:
                     self._consecutive_conn_failures = 0
                     self.is_online = bool(data.get("ok"))
                     self.requires_activation = bool(data.get("requires_activation"))
+                    self.predictor_version = str(
+                        data.get("version") or data.get("app_version") or ""
+                    ).strip()
+                    compat_ok, compat_reason = check_predictor_compatibility(data)
+                    self.version_incompatible = not compat_ok
+                    self.incompatible_reason = compat_reason
+                    if self.requires_activation:
+                        self.last_error_category = "activation_required"
+                    elif self.version_incompatible:
+                        self.last_error_category = "version_incompatible"
+                    else:
+                        self.last_error_category = ""
                     return data
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 self.is_online = False
-            elif not _is_timeout_error(exc):
+                if exc.code in (404, 426):
+                    self.version_incompatible = True
+                    self.incompatible_reason = f"预测器健康接口返回 HTTP {exc.code}"
+                    self.last_error_category = "version_incompatible"
+                else:
+                    self.last_error_category = "not_started"
+            elif _is_timeout_error(exc):
+                self.last_error_category = "timeout"
+            else:
                 self._record_connection_failure()
         return None
 
@@ -566,6 +744,8 @@ class PredictorBridgeClient:
                     self.requires_activation = False
                     self._consecutive_conn_failures = 0
                     self.is_online = True
+                    if not self.version_incompatible:
+                        self.last_error_category = ""
                     is_busy = bool(data.get("busy"))
                     self.last_busy = is_busy
                     self.apply_server_feedback(data)
@@ -634,14 +814,23 @@ class PredictorBridgeClient:
                 self.requires_activation = True
                 self._consecutive_conn_failures = 0
                 self.last_status = "activation_required"
+                self.last_error_category = "activation_required"
             elif isinstance(exc, urllib.error.HTTPError):
                 self.is_online = False
                 self.requires_activation = False
-                self.last_status = "http_error"
+                if exc.code in (404, 426):
+                    self.version_incompatible = True
+                    self.incompatible_reason = f"预测器桥接接口返回 HTTP {exc.code}"
+                    self.last_status = "version_incompatible"
+                    self.last_error_category = "version_incompatible"
+                else:
+                    self.last_status = "http_error"
+                    self.last_error_category = "not_started"
             elif _is_timeout_error(exc):
                 # 单次或偶发超时绝不置 is_online=False，仅返回只读 stale 缓存（严禁新交易）
                 self.last_busy = True
                 self.last_status = "timeout"
+                self.last_error_category = "timeout"
                 cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
                 if cached is not None:
                     self.last_cache_reused = True
