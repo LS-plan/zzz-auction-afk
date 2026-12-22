@@ -167,7 +167,7 @@ def test_v1013_final_bid_fast_poll_and_shortened_uncommitted_cap() -> None:
     assert inst_u5.command == CommandType.WAIT
     assert inst_u5.wait_seconds <= FINAL_BID_FAST_POLL_INTERVAL_SEC
 
-    # countdown_sec == 3 紧急窗口直接放行出价
+    # v1.1.1：彻底移除 countdown_sec <= 3 绕过，committed=False 在任意倒计时下均必须严格 WAIT
     obs_uncommitted_3s = FrameObservation(
         phase="FINAL_BID",
         round_num=4,
@@ -185,7 +185,7 @@ def test_v1013_final_bid_fast_poll_and_shortened_uncommitted_cap() -> None:
         enable_ref_floor_boost=True,
         match_wait_seconds=5.0,
     )
-    assert inst_u3.command == CommandType.SUBMIT_MIN_BID
+    assert inst_u3.command == CommandType.WAIT
     assert inst_u3.wait_seconds <= FINAL_BID_FAST_POLL_INTERVAL_SEC
 
     # 3) countdown_sec == 0 严禁提交出价
@@ -415,7 +415,7 @@ def test_v1013_provisional_or_wait_never_clicks_continue_prematurely(
 
 
 def test_v1013_round_50pct_timeout_alert_fallback_and_clear(monkeypatch) -> None:
-    assert PHASE_DURATION_DEFAULTS == {"CLUE_BUY": 30.0, "CLUE_AUCTION": 30.0, "FINAL_BID": 15.0}
+    assert PHASE_DURATION_DEFAULTS == {"CLUE_BUY": 30.0, "CLUE_AUCTION": 20.0, "FINAL_BID": 15.0}
 
     records: dict[str, list[str]] = {"info": [], "warning": [], "error": []}
     AuctionAfkApp, AuctionAfkConfig, _, _ = _install_od_stubs(monkeypatch, log_records=records)

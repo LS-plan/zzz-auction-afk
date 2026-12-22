@@ -24,6 +24,7 @@ from .const import (
     canonical_arena_key,
     compute_next_legal_bid,
     get_arena_bid_step,
+    is_legal_bid_on_grid,
 )
 
 VALID_RISK_PROFILES: tuple[str, ...] = ("conservative", "balanced", "aggressive")
@@ -36,10 +37,10 @@ def normalize_risk_profile(profile: str | None) -> str:
         return cleaned
     return "balanced"
 
-# 各交互阶段默认时限（秒），用于 50% 回合超时监测与告警兜底
+# 各交互阶段默认时限（秒），与 Predictor 统一为 30 / 20 / 15 秒，用于 50% 回合超时监测与告警兜底
 PHASE_DURATION_DEFAULTS: dict[str, float] = {
     "CLUE_BUY": 30.0,
-    "CLUE_AUCTION": 30.0,
+    "CLUE_AUCTION": 20.0,
     "FINAL_BID": 15.0,
 }
 
@@ -203,9 +204,163 @@ def is_provisional_or_wait_decision(
             return True, str(ca.get("reason") or "预测器抢拍评估暂态（provisional）")
     elif ph == "FINAL_BID":
         fb = decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else {}
-        if bool(fb.get("provisional")) or bool(fb.get("provisional_stale_posterior")):
-            return True, str(fb.get("reason") or "预测器终局评估暂态（provisional）")
+        if bool(fb.get("provisional")) or bool(fb.get("provisional_stale_posterior")) or bool(fb.get("refreshing")):
+            return True, str(fb.get("reason") or "预测器终局评估暂态（provisional/refreshing）")
     return False, ""
+
+
+def is_legacy_final_bid_protocol(
+    decision: dict[str, Any] | None,
+    final_bid: dict[str, Any] | None = None,
+) -> bool:
+    """仅当响应明确属于无 `contract_version` 且无 `final_bid.action`（且无 W/target 字段）的历史旧协议时返回 True。"""
+    if not isinstance(decision, dict):
+        return False
+    if decision.get("contract_version") is not None:
+        return False
+    fb = (
+        final_bid
+        if isinstance(final_bid, dict)
+        else (decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else None)
+    )
+    if not isinstance(fb, dict):
+        return False
+    if str(fb.get("action") or "").strip():
+        return False
+    if (
+        "walk_away_bid" in fb
+        or "effective_walk_away_bid" in fb
+        or "target_bid" in fb
+    ):
+        return False
+    return fb.get("recommended_cap") is not None
+
+
+def is_decision_same_match_round_phase(
+    decision: dict[str, Any] | None,
+    *,
+    expected_phase: str,
+    expected_round: int = 0,
+    expected_match_epoch: int | None = None,
+    expected_session_id: str | None = None,
+    expected_match_seq: int | None = None,
+) -> tuple[bool, str]:
+    """校验预测器决策是否归属于当前局、当前回合、当前阶段（防止跨局/跨回合/跨阶段复用）。"""
+    if not isinstance(decision, dict):
+        return True, ""
+    dec_phase = str(decision.get("phase") or "").strip().upper()
+    exp_phase = str(expected_phase or "").strip().upper()
+    if dec_phase and exp_phase and dec_phase != exp_phase:
+        return False, f"决策阶段不匹配({dec_phase} != {exp_phase})"
+
+    raw_dec_round = decision.get("round_num")
+    if raw_dec_round is not None and not isinstance(raw_dec_round, bool) and int(expected_round or 0) > 0:
+        try:
+            dec_round = int(raw_dec_round)
+        except (TypeError, ValueError):
+            return False, f"决策回合字段非法({raw_dec_round!r})"
+        if dec_round > 0 and dec_round != int(expected_round):
+            return False, f"决策回合不匹配(R{dec_round} != R{int(expected_round)})"
+
+    raw_dec_epoch = decision.get("match_epoch")
+    if (
+        expected_match_epoch is not None
+        and raw_dec_epoch is not None
+        and not isinstance(raw_dec_epoch, bool)
+    ):
+        try:
+            if int(raw_dec_epoch) != int(expected_match_epoch):
+                return False, f"决策局次不匹配(match_epoch={raw_dec_epoch} != {expected_match_epoch})"
+        except (TypeError, ValueError):
+            return False, f"决策局次字段非法({raw_dec_epoch!r})"
+
+    dec_sess = str(decision.get("plugin_session_id") or "").strip()
+    exp_sess = str(expected_session_id or "").strip()
+    if exp_sess and dec_sess and dec_sess != exp_sess:
+        return False, "决策会话 ID 不匹配"
+
+    raw_dec_seq = decision.get("plugin_match_seq")
+    if (
+        expected_match_seq is not None
+        and int(expected_match_seq) > 0
+        and raw_dec_seq is not None
+        and not isinstance(raw_dec_seq, bool)
+    ):
+        try:
+            dec_seq = int(raw_dec_seq)
+        except (TypeError, ValueError):
+            return False, f"决策对局序号非法({raw_dec_seq!r})"
+        if dec_seq > 0 and dec_seq != int(expected_match_seq):
+            return False, f"决策对局序号不匹配(seq={dec_seq} != {int(expected_match_seq)})"
+
+    return True, ""
+
+
+def _resolve_walk_away_ceiling(
+    decision: dict[str, Any],
+    fb: dict[str, Any],
+) -> tuple[str, int | None, str]:
+    """统一解析终局放弃线三态：返回 (status, ceiling, reason)。
+
+    status 取值：
+    - "explicit_zero": `walk_away_bid <= 0` 或 `effective_walk_away_bid <= 0`（任何一方为 0 均严格停手，绝不互相覆盖）
+    - "missing": 非旧协议下缺失有效放弃线（None），严格等待，绝不退回 `target_bid` 或 `recommended_cap`
+    - "positive": 有效正放弃线，取 `min(W, effective_W)`（两者均给出时）
+    - "legacy": 明确识别的历史旧协议响应（无 `contract_version`、无 `action`、无 W/target 字段）
+    """
+    raw_walk = fb.get("walk_away_bid")
+    raw_eff_walk = fb.get("effective_walk_away_bid")
+
+    # 显式零放弃线最高优先级：effective_walk_away_bid 绝不可覆盖 walk_away_bid == 0，反之亦然
+    if raw_walk is not None and not isinstance(raw_walk, bool):
+        w_val = int(raw_walk)
+        if w_val <= 0:
+            return (
+                "explicit_zero",
+                0,
+                str(fb.get("stop_reason") or fb.get("reason") or "预测器放弃线为 0，明确停手"),
+            )
+    else:
+        w_val = None
+
+    if raw_eff_walk is not None and not isinstance(raw_eff_walk, bool):
+        ew_val = int(raw_eff_walk)
+        if ew_val <= 0:
+            return (
+                "explicit_zero",
+                0,
+                str(fb.get("stop_reason") or fb.get("reason") or "预测器有效放弃线为 0，明确停手"),
+            )
+    else:
+        ew_val = None
+
+    if is_legacy_final_bid_protocol(decision, fb):
+        return "legacy", None, ""
+
+    has_contract_ver = decision.get("contract_version") is not None
+    has_walk_key = "walk_away_bid" in fb
+    has_eff_walk_key = "effective_walk_away_bid" in fb
+
+    if has_contract_ver:
+        if w_val is None or ew_val is None:
+            return (
+                "missing",
+                None,
+                str(fb.get("reason") or "新版契约缺失 walk_away_bid/effective_walk_away_bid(None)，严格等待"),
+            )
+        return "positive", min(w_val, ew_val), ""
+
+    # 非旧协议且未携带 contract_version：显式传入 None 或双缺失均视作 W 缺失，绝不退回 target_bid/recommended_cap
+    if (has_walk_key and w_val is None) or (has_eff_walk_key and ew_val is None) or (w_val is None and ew_val is None):
+        return (
+            "missing",
+            None,
+            str(fb.get("reason") or "预测器放弃线缺失(None)，严格等待，不得回退 target_bid 或 recommended_cap"),
+        )
+
+    if w_val is not None and ew_val is not None:
+        return "positive", min(w_val, ew_val), ""
+    return "positive", int(w_val if w_val is not None else ew_val), ""
 
 
 class CommandType(str, Enum):
@@ -1385,14 +1540,31 @@ def compute_dynamic_bid_cap(
     entry_fee = ARENA_ENTRY_FEES.get(canon_arena, 0)
     step = get_arena_bid_step(canon_arena)
 
-    # 0. 预测器智能联动模式（核心闭环：端到端 trade_allowed 闸门 + 三态零放弃线不可复活 + 单一放弃线 W）
+    # 0. 预测器智能联动模式（核心闭环：端到端统一执行门禁 + 三态零放弃线不可复活 + 单一放弃线 min(W, effective_W)）
     if strategy == "predictor_smart_play":
         if isinstance(predictor_decision, dict):
+            if not predictor_decision.get("ready"):
+                return 0, "预测器决策尚未就绪(ready=False)，等待新鲜决策"
+            if is_decision_stale_or_busy(predictor_decision):
+                return 0, "预测器决策处于 stale/busy/cached 态，禁止发起新增出价"
+            is_prov, prov_reason = is_provisional_or_wait_decision(predictor_decision, "FINAL_BID")
+            if is_prov:
+                return 0, prov_reason or "预测器终局评估暂态(provisional/refreshing)，禁止发起新增出价"
             blocked, block_reason = is_decision_trade_blocked(predictor_decision)
             if blocked:
                 return 0, block_reason
-        fb = (predictor_decision or {}).get("final_bid") if isinstance(predictor_decision, dict) else None
-        if isinstance(fb, dict):
+            if (
+                predictor_decision.get("contract_version") is not None
+                and predictor_decision.get("trade_allowed") is not True
+            ):
+                return 0, str(
+                    predictor_decision.get("trade_block_reason")
+                    or "新版契约未授权 trade_allowed=True，禁止交易"
+                )
+            fb = predictor_decision.get("final_bid")
+            if not isinstance(fb, dict):
+                return 0, "预测器缺少 final_bid 载荷，严格等待"
+
             fb_action = str(fb.get("action") or "").strip().lower()
             rec_btn = str(fb.get("recommended_button") or "").strip().lower()
             rem_slots = fb.get("remaining_bid_slots")
@@ -1404,35 +1576,16 @@ def compute_dynamic_bid_cap(
                 stop_note = str(fb.get("stop_reason") or fb.get("reason") or "预测器判定超放弃线或无出价次数，停手吃分红")
                 return 0, stop_note
 
-            # 严格三态判断（H10 + §3.3）：None=未提供，<=0=明确停手，严禁用 `or` 复活正值或回退 ref_min
-            raw_eff_walk = fb.get("effective_walk_away_bid")
-            raw_walk = fb.get("walk_away_bid")
+            w_status, w_ceiling, w_reason = _resolve_walk_away_ceiling(predictor_decision, fb)
+            if w_status == "explicit_zero":
+                return 0, w_reason
+
             raw_target = fb.get("target_bid")
-            raw_rec_cap = fb.get("recommended_cap")
+            if raw_target is not None and not isinstance(raw_target, bool) and int(raw_target) <= 0:
+                return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器授权目标价为 0，明确停手")
 
-            eff_walk: int | None
-            if raw_eff_walk is not None:
-                eff_walk = int(raw_eff_walk)
-                if eff_walk <= 0:
-                    return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器有效放弃线为 0，明确停手")
-            elif raw_walk is not None:
-                eff_walk = int(raw_walk)
-                if eff_walk <= 0:
-                    return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器放弃线为 0，明确停手")
-            else:
-                eff_walk = None
-
-            target_bid: int | None
-            if raw_target is not None:
-                target_bid = int(raw_target)
-                if target_bid <= 0:
-                    return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器授权目标价为 0，明确停手")
-            else:
-                target_bid = None
-
-            # 新契约（§3.3）：给出 W 时直接以 W 为准，绝不再用 recommended_cap 截断 W
-            if eff_walk is not None and eff_walk > 0:
-                raw_cap = eff_walk
+            if w_status == "positive" and w_ceiling is not None and w_ceiling > 0:
+                raw_cap = w_ceiling
                 if max_final_bid_cap > 0:
                     raw_cap = min(raw_cap, max_final_bid_cap)
                 note = str(fb.get("reason") or f"预测器单一放弃线 {raw_cap:,}")
@@ -1440,31 +1593,29 @@ def compute_dynamic_bid_cap(
                     note += f" (触发硬封顶 {max_final_bid_cap:,})"
                 return raw_cap, note
 
-            if prior_stop_locked and target_bid is None:
-                return 0, "已锁定预测器停手指令，None 不得复活出价"
+            if w_status == "missing":
+                if prior_stop_locked:
+                    return 0, "已锁定预测器停手指令，缺失放弃线(None)不得复活出价"
+                return 0, w_reason
 
-            if target_bid is not None and target_bid > 0:
-                raw_cap = target_bid
-                if max_final_bid_cap > 0:
-                    raw_cap = min(raw_cap, max_final_bid_cap)
-                note = str(fb.get("reason") or f"预测器授权目标价 {raw_cap:,}")
-                if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
-                    note += f" (触发硬封顶 {max_final_bid_cap:,})"
-                return raw_cap, note
-
-            # 旧预测器兼容路径：未提供 walk_away_bid / target_bid 时仅使用 recommended_cap
-            if raw_rec_cap is not None:
-                pred_cap = int(raw_rec_cap)
-                if pred_cap <= 0:
-                    return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器推荐上限为 0，明确停手")
-                floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
-                raw_cap = max(pred_cap, floor_cap)
-                if max_final_bid_cap > 0:
-                    raw_cap = min(raw_cap, max_final_bid_cap)
-                note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
-                if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
-                    note += f" (触发硬封顶 {max_final_bid_cap:,})"
-                return raw_cap, note
+            # 仅限明确识别的历史旧协议响应（无 contract_version、无 action、无 W/target 字段）
+            if w_status == "legacy":
+                if prior_stop_locked:
+                    return 0, "已锁定预测器停手指令，旧协议字段不得复活出价"
+                raw_rec_cap = fb.get("recommended_cap")
+                if raw_rec_cap is not None:
+                    pred_cap = int(raw_rec_cap)
+                    if pred_cap <= 0:
+                        return 0, str(fb.get("stop_reason") or fb.get("reason") or "预测器推荐上限为 0，明确停手")
+                    floor_cap = ref_min if (enable_ref_floor_boost and ref_min > 0) else 0
+                    raw_cap = max(pred_cap, floor_cap)
+                    if max_final_bid_cap > 0:
+                        raw_cap = min(raw_cap, max_final_bid_cap)
+                    note = str(fb.get("reason") or f"预测器动态上限 {raw_cap:,}")
+                    if max_final_bid_cap > 0 and raw_cap == max_final_bid_cap:
+                        note += f" (触发硬封顶 {max_final_bid_cap:,})"
+                    return raw_cap, note
+                return 0, "旧协议缺少有效推荐上限，停手等待"
 
         if prior_stop_locked:
             return 0, "已锁定预测器停手指令，空决策不得复活出价"
@@ -1550,6 +1701,9 @@ def _should_trigger_early_auction(
     strategy: str,
     *,
     enable_early_auction_rush: bool = False,
+    expected_match_epoch: int | None = None,
+    expected_session_id: str | None = None,
+    expected_match_seq: int | None = None,
 ) -> tuple[bool, str]:
     """判断 R2+ 阶段预测器是否推荐触发「提前竞拍」（early_auction.action == 'rush'）。"""
     if not enable_early_auction_rush:
@@ -1561,9 +1715,24 @@ def _should_trigger_early_auction(
     dec = obs.predictor_decision
     if not isinstance(dec, dict) or not dec.get("ready"):
         return False, ""
-    if dec.get("committed") is False:
+    if dec.get("committed") is False or (
+        dec.get("contract_version") is not None and dec.get("committed") is not True
+    ):
         return False, ""
     if is_decision_stale_or_busy(dec):
+        return False, ""
+    is_prov, _ = is_provisional_or_wait_decision(dec, obs.phase)
+    if is_prov:
+        return False, ""
+    same_scope, _ = is_decision_same_match_round_phase(
+        dec,
+        expected_phase=obs.phase,
+        expected_round=obs.round_num,
+        expected_match_epoch=expected_match_epoch,
+        expected_session_id=expected_session_id,
+        expected_match_seq=expected_match_seq,
+    )
+    if not same_scope:
         return False, ""
     blocked, _ = is_decision_trade_blocked(dec)
     if blocked:
@@ -1595,8 +1764,10 @@ def plan_next_instruction(
     clue_already_bought: bool = False,
     max_final_bid_cap: int = 0,
     agent_switch_done: bool = False,
-    allow_uncommitted_final_bid: bool = False,
     prior_stop_locked: bool = False,
+    expected_match_epoch: int | None = None,
+    expected_session_id: str | None = None,
+    expected_match_seq: int | None = None,
 ) -> ActionInstruction:
     """核心策略决策函数：把感知快照（含预测器决策）转化为唯一、可执行、带防重保护的操作指令。"""
     if obs.phase == "LOBBY":
@@ -1744,19 +1915,33 @@ def plan_next_instruction(
             is_prov, prov_reason = is_provisional_or_wait_decision(obs.predictor_decision, "CLUE_BUY")
             is_stale_busy = is_decision_stale_or_busy(obs.predictor_decision)
             is_trade_blocked, _block_reason = is_decision_trade_blocked(obs.predictor_decision)
-            if is_prov or is_stale_busy:
+            same_scope_cb, scope_cb_reason = is_decision_same_match_round_phase(
+                obs.predictor_decision,
+                expected_phase="CLUE_BUY",
+                expected_round=obs.round_num,
+                expected_match_epoch=expected_match_epoch,
+                expected_session_id=expected_session_id,
+                expected_match_seq=expected_match_seq,
+            )
+            if is_prov or is_stale_busy or not same_scope_cb:
                 if obs.countdown_sec is None or obs.countdown_sec > 2.5:
                     return ActionInstruction(
                         command=CommandType.WAIT,
                         wait_seconds=0.35,
-                        reason=prov_reason or f"第{obs.round_num or '?'}回合预测器线索计算繁忙/缓存过期，0.35s 短重试（严禁基于旧缓存购入）",
+                        reason=prov_reason
+                        or scope_cb_reason
+                        or f"第{obs.round_num or '?'}回合预测器线索计算繁忙/缓存过期，0.35s 短重试（严禁基于旧缓存购入）",
                     )
             elif is_trade_blocked:
                 # 预测器明确禁止交易时不买线索，直接走后续继续/等待逻辑
                 pass
             elif isinstance(obs.predictor_decision, dict) and obs.predictor_decision.get("ready"):
                 cb = obs.predictor_decision.get("clue_buy") or {}
-                if obs.predictor_decision.get("committed") is False:
+                uncommitted_cb = obs.predictor_decision.get("committed") is False or (
+                    obs.predictor_decision.get("contract_version") is not None
+                    and obs.predictor_decision.get("committed") is not True
+                )
+                if uncommitted_cb:
                     if obs.countdown_sec is None or obs.countdown_sec > 2.5:
                         return ActionInstruction(
                             command=CommandType.WAIT,
@@ -1766,25 +1951,27 @@ def plan_next_instruction(
                                 or f"第{obs.round_num or '?'}回合等待预测器线索评估稳定（committed=False，暂不点继续）"
                             ),
                         )
-                slot = int(cb.get("slot") or 0)
-                if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
-                    card = next((c for c in obs.shop_clues if c.slot == slot), None)
-                    if card is not None and (card.expired or card.disabled) and not card.purchased:
-                        return ActionInstruction(
-                            command=CommandType.WAIT,
-                            wait_seconds=0.6,
-                            reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束或不可购买，跳过点击等待刷新",
-                        )
-                    if card is None or not card.purchased:
-                        return ActionInstruction(
-                            command=CommandType.BUY_CLUE_SLOT,
-                            slot=slot,
-                            target_text="购买",
-                            target_area=f"局内-线索卡位{slot}购买",
-                            wait_seconds=0.85,
-                            cooldown_seconds=1.2,
-                            reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
-                        )
+                    # 倒计时 <= 2.5s 仅允许无花费继续/跳过，绝不允许基于 uncommitted 购买线索
+                else:
+                    slot = int(cb.get("slot") or 0)
+                    if cb.get("action") == "buy_slot" and slot in (1, 2, 3):
+                        card = next((c for c in obs.shop_clues if c.slot == slot), None)
+                        if card is not None and (card.expired or card.disabled) and not card.purchased:
+                            return ActionInstruction(
+                                command=CommandType.WAIT,
+                                wait_seconds=0.6,
+                                reason=f"第{obs.round_num or '?'}回合卡位#{slot}已结束或不可购买，跳过点击等待刷新",
+                            )
+                        if card is None or not card.purchased:
+                            return ActionInstruction(
+                                command=CommandType.BUY_CLUE_SLOT,
+                                slot=slot,
+                                target_text="购买",
+                                target_area=f"局内-线索卡位{slot}购买",
+                                wait_seconds=0.85,
+                                cooldown_seconds=1.2,
+                                reason=f"第{obs.round_num or '?'}回合预测器建议购买：{cb.get('reason', f'卡位#{slot}')}",
+                            )
             elif obs.countdown_sec is None or obs.countdown_sec > 2.5:
                 return ActionInstruction(
                     command=CommandType.WAIT,
@@ -1797,6 +1984,9 @@ def plan_next_instruction(
             obs,
             strategy,
             enable_early_auction_rush=enable_early_auction_rush,
+            expected_match_epoch=expected_match_epoch,
+            expected_session_id=expected_session_id,
+            expected_match_seq=expected_match_seq,
         )
         if want_rush:
             return ActionInstruction(
@@ -1842,6 +2032,30 @@ def plan_next_instruction(
                     wait_seconds=0.35,
                     reason=f"第{obs.round_num or '?'}回合预测器繁忙/缓存过期，禁止发起新抢拍",
                 )
+            is_prov_auc, prov_auc_reason = is_provisional_or_wait_decision(
+                obs.predictor_decision,
+                "CLUE_AUCTION",
+            )
+            if is_prov_auc:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    wait_seconds=0.35,
+                    reason=prov_auc_reason or f"第{obs.round_num or '?'}回合预测器抢拍评估暂态(provisional/refreshing)，禁止发起新抢拍",
+                )
+            same_scope_auc, scope_auc_reason = is_decision_same_match_round_phase(
+                obs.predictor_decision,
+                expected_phase="CLUE_AUCTION",
+                expected_round=obs.round_num,
+                expected_match_epoch=expected_match_epoch,
+                expected_session_id=expected_session_id,
+                expected_match_seq=expected_match_seq,
+            )
+            if not same_scope_auc:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    wait_seconds=0.35,
+                    reason=f"第{obs.round_num or '?'}回合{scope_auc_reason}，禁止发起新抢拍",
+                )
             blocked_auc, block_auc_reason = is_decision_trade_blocked(obs.predictor_decision)
             if blocked_auc:
                 return ActionInstruction(
@@ -1850,7 +2064,10 @@ def plan_next_instruction(
                     reason=f"第{obs.round_num or '?'}回合预测器禁止交易（{block_auc_reason}），静默观望",
                 )
             ca = obs.predictor_decision.get("clue_auction") or {}
-            if obs.predictor_decision.get("committed") is False:
+            if obs.predictor_decision.get("committed") is False or (
+                obs.predictor_decision.get("contract_version") is not None
+                and obs.predictor_decision.get("committed") is not True
+            ):
                 return ActionInstruction(
                     command=CommandType.WAIT,
                     wait_seconds=0.5,
@@ -1900,6 +2117,9 @@ def plan_next_instruction(
                     obs,
                     strategy,
                     enable_early_auction_rush=enable_early_auction_rush,
+                    expected_match_epoch=expected_match_epoch,
+                    expected_session_id=expected_session_id,
+                    expected_match_seq=expected_match_seq,
                 )
                 if want_rush:
                     return ActionInstruction(
@@ -1921,6 +2141,9 @@ def plan_next_instruction(
                 obs,
                 strategy,
                 enable_early_auction_rush=enable_early_auction_rush,
+                expected_match_epoch=expected_match_epoch,
+                expected_session_id=expected_session_id,
+                expected_match_seq=expected_match_seq,
             )
             if want_rush:
                 return ActionInstruction(
@@ -1955,6 +2178,9 @@ def plan_next_instruction(
             obs,
             strategy,
             enable_early_auction_rush=enable_early_auction_rush,
+            expected_match_epoch=expected_match_epoch,
+            expected_session_id=expected_session_id,
+            expected_match_seq=expected_match_seq,
         )
         if want_rush:
             return ActionInstruction(
@@ -1985,18 +2211,49 @@ def plan_next_instruction(
                 reason="终局倒计时已归零(0s)，中止出价等待结算",
             )
 
-        # 2B.4 / 3B：stale / busy 缓存严禁发起新增终局出价（只允许展示/等待/停手）
-        if (
-            strategy == "predictor_smart_play"
-            and isinstance(obs.predictor_decision, dict)
-            and is_decision_stale_or_busy(obs.predictor_decision)
-        ):
-            return ActionInstruction(
-                command=CommandType.WAIT,
-                dynamic_bid_cap=0,
-                wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
-                reason="预测器决策处于 stale/busy 缓存态，禁止发起新增出价，等待新鲜决策",
+        # 统一 AFK 执行门禁（v1.1.1）：
+        # ready && committed && trade_allowed && !busy && !stale && !cached && !provisional && !refreshing
+        # && same_match_round_phase && action == "bid" && W > 0 && effective_W > 0
+        # && next_legal <= target <= min(W, effective_W, enabled_user_cap) && target_on_grid
+        if strategy == "predictor_smart_play" and isinstance(obs.predictor_decision, dict):
+            dec = obs.predictor_decision
+            if not dec.get("ready"):
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason="预测器终局决策尚未就绪(ready=False)，严格等待",
+                )
+            if is_decision_stale_or_busy(dec):
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason="预测器决策处于 stale/busy/cached 缓存态，禁止发起新增出价，等待新鲜决策",
+                )
+            is_prov_fb, prov_fb_reason = is_provisional_or_wait_decision(dec, "FINAL_BID")
+            if is_prov_fb:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason=prov_fb_reason or "预测器终局评估处于 provisional/refreshing 暂态，禁止发起新增出价",
+                )
+            same_scope_fb, scope_fb_reason = is_decision_same_match_round_phase(
+                dec,
+                expected_phase="FINAL_BID",
+                expected_round=obs.round_num,
+                expected_match_epoch=expected_match_epoch,
+                expected_session_id=expected_session_id,
+                expected_match_seq=expected_match_seq,
             )
+            if not same_scope_fb:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason=f"终局决策作用域不匹配（{scope_fb_reason}），禁止发起新增出价",
+                )
 
         snap = obs.final_bid or FinalBidSnapshot(0, 0, False, None)
         pred_fb = (
@@ -2011,6 +2268,39 @@ def plan_next_instruction(
         )
         pred_fb_action = str((pred_fb or {}).get("action") or "").strip().lower()
         pred_rec_btn = str((pred_fb or {}).get("recommended_button") or "").strip().lower()
+        has_contract_ver = bool(
+            isinstance(obs.predictor_decision, dict)
+            and obs.predictor_decision.get("contract_version") is not None
+        )
+        is_legacy_fb = bool(
+            isinstance(obs.predictor_decision, dict)
+            and pred_fb is not None
+            and is_legacy_final_bid_protocol(obs.predictor_decision, pred_fb)
+        )
+
+        # 未提交决策严禁发起新出价（v1.1.1：彻底移除 <=3s 与 0.8s 绕过路径）
+        if (
+            strategy == "predictor_smart_play"
+            and isinstance(obs.predictor_decision, dict)
+            and (
+                obs.predictor_decision.get("committed") is False
+                or (has_contract_ver and obs.predictor_decision.get("committed") is not True)
+            )
+        ):
+            blocked_uncomm, block_uncomm_reason = is_decision_trade_blocked(obs.predictor_decision)
+            if blocked_uncomm:
+                return ActionInstruction(
+                    command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                    dynamic_bid_cap=0,
+                    wait_seconds=hold_wait_sec,
+                    reason=f"终局不出价（{block_uncomm_reason}），坐等结算吃25%败方分红",
+                )
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                dynamic_bid_cap=0,
+                wait_seconds=0.20 if in_final_6s else 0.4,
+                reason="等待预测器终局出价决策确认（committed=False，严禁绕过）",
+            )
 
         dyn_cap, cap_note = compute_dynamic_bid_cap(
             strategy=strategy,
@@ -2026,6 +2316,26 @@ def plan_next_instruction(
         )
 
         if strategy == "pure_afk_dividend" or dyn_cap <= 0:
+            # 新版契约下 W 缺失（None）且未触发显式停手/锁定时严格 WAIT（绝不退回 target_bid/recommended_cap/ref_min）
+            if (
+                strategy == "predictor_smart_play"
+                and isinstance(obs.predictor_decision, dict)
+                and pred_fb is not None
+                and not prior_stop_locked
+                and not is_decision_trade_blocked(obs.predictor_decision)[0]
+                and pred_fb_action not in ("stop", "fold", "hold")
+                and pred_rec_btn != "none"
+            ):
+                w_st, _, w_msg = _resolve_walk_away_ceiling(obs.predictor_decision, pred_fb)
+                raw_rc = pred_fb.get("recommended_cap")
+                explicit_zero_rc = raw_rc is not None and not isinstance(raw_rc, bool) and int(raw_rc) <= 0
+                if w_st == "missing" and not explicit_zero_rc:
+                    return ActionInstruction(
+                        command=CommandType.WAIT,
+                        dynamic_bid_cap=0,
+                        wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                        reason=w_msg or cap_note,
+                    )
             return ActionInstruction(
                 command=CommandType.HOLD_OR_EAT_DIVIDEND,
                 dynamic_bid_cap=0,
@@ -2039,6 +2349,17 @@ def plan_next_instruction(
                 dynamic_bid_cap=dyn_cap,
                 wait_seconds=hold_wait_sec,
                 reason=str((pred_fb or {}).get("reason") or f"预测器判定当前已领先/暂缓，收手阈值 {dyn_cap:,}"),
+            )
+
+        if pred_fb is not None and not is_legacy_fb and pred_fb_action != "bid":
+            return ActionInstruction(
+                command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                dynamic_bid_cap=dyn_cap,
+                wait_seconds=hold_wait_sec,
+                reason=str(
+                    pred_fb.get("reason")
+                    or f"统一执行门禁：action={pred_fb_action or 'missing'} 非 bid，停手观望"
+                ),
             )
 
         if snap.is_leading:
@@ -2055,21 +2376,6 @@ def plan_next_instruction(
                 dynamic_bid_cap=dyn_cap,
                 wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.8,
                 reason="本局 5 次出价机会已用完，等待结算",
-            )
-
-        if (
-            pred_fb is not None
-            and isinstance(obs.predictor_decision, dict)
-            and obs.predictor_decision.get("committed") is False
-            and pred_fb_action == "bid"
-            and not allow_uncommitted_final_bid
-            and (obs.countdown_sec is None or obs.countdown_sec > 3)
-        ):
-            return ActionInstruction(
-                command=CommandType.WAIT,
-                dynamic_bid_cap=dyn_cap,
-                wait_seconds=0.20 if in_final_6s else 0.4,
-                reason="等待预测器终局出价决策确认（committed=False）",
             )
 
         if bid_cooldown_remaining > 0:
@@ -2100,9 +2406,17 @@ def plan_next_instruction(
                 reason=f"场上已有人出价 {snap.highest_bid:,}，妮可压分不追高，保本吃分红",
             )
 
-        # Codex §3.3 单一执行契约：预测器给出新版 target_bid 时严格校验 action=="bid" 且 next_legal_bid <= target_bid <= max_allowed
-        has_single_exec_target = pred_fb is not None and pred_fb.get("target_bid") is not None
-        auth_target_bid = int(pred_fb["target_bid"]) if has_single_exec_target else 0
+        # Codex 统一执行门禁：新版契约必须提供合法网格内的 target_bid，严格校验 action=="bid" 且 next_legal <= target <= min(W, eff_W, hard_cap)
+        raw_target_bid = pred_fb.get("target_bid") if pred_fb is not None else None
+        if has_contract_ver and raw_target_bid is None:
+            return ActionInstruction(
+                command=CommandType.WAIT,
+                dynamic_bid_cap=0,
+                wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                reason="统一执行门禁：新版契约缺少 target_bid，严格等待",
+            )
+        has_single_exec_target = pred_fb is not None and raw_target_bid is not None
+        auth_target_bid = int(raw_target_bid) if has_single_exec_target else 0
         if has_single_exec_target:
             if pred_fb_action != "bid":
                 return ActionInstruction(
@@ -2129,6 +2443,20 @@ def plan_next_instruction(
                     reason=(
                         f"{bid_expr} > 预测器授权目标价 {auth_target_bid:,}（放弃线 {dyn_cap:,}），"
                         "绝不自行追至放弃线，停止加价"
+                    ),
+                )
+            if not is_legal_bid_on_grid(
+                auth_target_bid,
+                arena_key,
+                current_highest_bid=snap.highest_bid,
+            ):
+                return ActionInstruction(
+                    command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                    dynamic_bid_cap=dyn_cap,
+                    wait_seconds=hold_wait_sec,
+                    reason=(
+                        f"统一执行门禁：预测器授权目标价 {auth_target_bid:,} 不在场次合法出价网格上"
+                        f"（next_legal={next_bid:,}, step={step:,}），拒绝执行"
                     ),
                 )
 

@@ -2,9 +2,9 @@
   "id": "auction_afk",
   "name": "千王之王 · 拍卖大亨挂机助手",
   "cover": "cover.webp",
-  "summary": "绝区零拍卖大亨全自动游玩与挂机插件（v1.1.0）：适配 zzz-auction-predictor v1.1.0 单一执行契约（action/target_bid/walk_away_bid 解除双重压顶、W=0 停手锁定、稳健/均衡/积极风险档透传）、限定徽章 ROI 根治皮肤星见雅与叶瞬光误识别、房间异常/双端不一致弹窗安全恢复、F2 防丢键与预测器联动诊断引导，亦支持大众场跟拍、纯挂机分红与富豪场妮可压分。",
-  "version": "1.1.0",
-  "versionCode": 17,
+  "summary": "绝区零拍卖大亨全自动游玩与挂机插件（v1.1.1）：执行安全收口与三端契约统一（统一权威出价网格与网格校验、移除全部未提交绕过、禁止 W=0/None 复活与 provisional/refreshing/cached 交易、match_epoch 跨局缓存隔离、30/20/15 阶段窗口与健康检查契约 1.1.0/epoch 110 校验）、适配 zzz-auction-predictor v1.1.0+ 单一执行契约、限定徽章 ROI 根治皮肤星见雅误识别、房间异常安全恢复与 F2 防丢键。",
+  "version": "1.1.1",
+  "versionCode": 18,
   "author": {
     "name": "LS-plan",
     "url": "https://github.com/LS-plan"

@@ -205,8 +205,8 @@ def test_v1014_kicked_handler_guards_against_in_match_anchors_and_top_left_back(
 
 def test_v1014_version_bumped() -> None:
     plugin_meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_meta["version"] == "1.1.0"
-    assert plugin_meta["versionCode"] == 17
+    assert plugin_meta["version"] == "1.1.1"
+    assert plugin_meta["versionCode"] == 18
 
     pyproject_text = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.0"' in pyproject_text
+    assert 'version = "1.1.1"' in pyproject_text

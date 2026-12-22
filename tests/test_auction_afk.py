@@ -671,8 +671,8 @@ def test_xingui_yeshunguang_predictor_smart_play_full_loop() -> None:
 
 def test_v100_predictor_discovery_and_plugin_flag(tmp_path: Path, monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.1.0"
-    assert meta["versionCode"] >= 17
+    assert meta["version"] == "1.1.1"
+    assert meta["versionCode"] >= 18
     assert "network" in meta["risk"]
 
     fake_exe = tmp_path / "zzz-auction-server.exe"
@@ -747,7 +747,7 @@ def test_v103_walk_away_and_remaining_slots_gate():
     )
     assert cap2 == 0
 
-    # effective_walk_away_bid clamps recommended_cap
+    # v1.1.1 统一门禁：上限严格取 min(walk_away_bid, effective_walk_away_bid)，且 recommended_cap 仅作展示
     cap3, _ = compute_dynamic_bid_cap(
         strategy="predictor_smart_play",
         arena_key="xingui",
@@ -766,7 +766,27 @@ def test_v103_walk_away_and_remaining_slots_gate():
             },
         },
     )
-    assert cap3 == 780_000
+    assert cap3 == 760_000
+
+    cap4, _ = compute_dynamic_bid_cap(
+        strategy="predictor_smart_play",
+        arena_key="xingui",
+        base_cap=0,
+        ref_min=400_000,
+        board_stats=board,
+        enable_ref_floor_boost=True,
+        predictor_decision={
+            "ready": True,
+            "final_bid": {
+                "action": "bid",
+                "recommended_cap": 900_000,
+                "walk_away_bid": 800_000,
+                "effective_walk_away_bid": 760_000,
+                "remaining_bid_slots": 3,
+            },
+        },
+    )
+    assert cap4 == 760_000
 
 
 def test_v1011_committed_gate_blocks_premature_skip_and_bid() -> None:

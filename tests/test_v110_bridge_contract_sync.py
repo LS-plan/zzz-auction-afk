@@ -30,11 +30,13 @@ def _load_contract() -> dict[str, Any]:
 def _verify_single_execution_contract(
     final_bid: dict[str, Any],
     *,
+    venue: str,
+    current_highest_bid: int,
     next_legal_bid: int,
     user_hard_cap: int,
     allowed_risk_profiles: set[str],
 ) -> bool:
-    """Validate AFK single-execution contract: next_legal_bid <= target_bid <= min(W, hard_cap)."""
+    """Validate AFK single-execution contract: action=='bid', W>0, eff_W>0, next_legal <= target <= min(W, eff_W, hard_cap), target_on_grid."""
     action = str(final_bid.get("action") or "").strip().lower()
     rp = str(final_bid.get("risk_profile") or "").strip().lower()
     if rp not in allowed_risk_profiles:
@@ -44,24 +46,32 @@ def _verify_single_execution_contract(
     eff_walk_away = final_bid.get("effective_walk_away_bid")
     target = final_bid.get("target_bid")
 
-    # Explicit zero stop invariant: never bid when walk_away_bid == 0.
+    # Explicit zero stop invariant: never bid when walk_away_bid == 0 or effective_walk_away_bid == 0.
     if walk_away == 0 or eff_walk_away == 0:
         return False
 
-    # Missing ceiling invariant: never revive bidding when walk_away_bid is None.
+    # Missing ceiling invariant: never revive bidding when walk_away_bid or effective_walk_away_bid is None.
     if walk_away is None or eff_walk_away is None or target is None:
         return False
 
     if action != "bid":
         return False
 
-    w_int = int(eff_walk_away)
+    w_raw = int(walk_away)
+    w_eff = int(eff_walk_away)
     t_int = int(target)
-    if w_int <= 0 or t_int <= 0 or t_int > w_int:
+    if w_raw <= 0 or w_eff <= 0 or t_int <= 0:
         return False
 
-    ceiling = min(w_int, int(user_hard_cap))
-    return int(next_legal_bid) <= t_int <= ceiling
+    ceiling = min(w_raw, w_eff, int(user_hard_cap))
+    if not (int(next_legal_bid) <= t_int <= ceiling):
+        return False
+
+    return const.is_legal_bid_on_grid(
+        t_int,
+        venue,
+        current_highest_bid=int(current_highest_bid),
+    )
 
 
 def test_shared_bridge_contract_version_and_venues() -> None:
@@ -73,16 +83,23 @@ def test_shared_bridge_contract_version_and_venues() -> None:
     venues = contract["venues"]
     assert set(venues.keys()) == {"dazhong", "xingui", "fuhao"}
 
-    venue_to_afk = {
-        "dazhong": "public",
-        "xingui": "upstart",
-        "fuhao": "tycoon",
+    expected_venues: dict[str, tuple[str, int, int, int]] = {
+        "dazhong": ("public", 0, 30_000, 20_000),
+        "xingui": ("upstart", 50_000, 250_000, 250_000),
+        "fuhao": ("tycoon", 100_000, 600_000, 500_000),
     }
-    for v_key, afk_key in venue_to_afk.items():
+    for v_key, (afk_key, exp_entry_fee, exp_opening_bid, exp_bid_step) in expected_venues.items():
         v_cfg = venues[v_key]
-        assert v_cfg["entry_fee"] == const.ARENA_ENTRY_FEES[afk_key]
-        assert v_cfg["opening_bid"] > 0
-        assert v_cfg["bid_step"] > 0
+        assert v_cfg["entry_fee"] == exp_entry_fee
+        assert const.ARENA_ENTRY_FEES[afk_key] == exp_entry_fee
+        assert v_cfg["opening_bid"] == exp_opening_bid
+        assert const.ARENA_MIN_START_BIDS[afk_key] == exp_opening_bid
+        assert const.get_arena_min_start_bid(v_key) == exp_opening_bid
+        assert v_cfg["bid_step"] == exp_bid_step
+        assert const.ARENA_BID_STEPS[afk_key] == exp_bid_step
+        assert const.get_arena_bid_step(v_key) == exp_bid_step
+        assert const.compute_next_legal_bid(0, v_key) == exp_opening_bid
+        assert const.compute_next_legal_bid(exp_opening_bid, v_key) == exp_opening_bid + exp_bid_step
         assert const.canonical_arena_key(v_key) == afk_key
         assert const.canonical_arena_key(afk_key) == afk_key
         assert {v_key, afk_key}.issubset(set(v_cfg["aliases"]))
@@ -93,6 +110,11 @@ def test_shared_bridge_contract_risk_profiles_and_final_bid_schema() -> None:
     rp = contract["risk_profiles"]
     assert rp["allowed"] == ["conservative", "balanced", "aggressive"]
     assert rp["default"] == "balanced"
+    assert rp["cvar_lambda"] == {
+        "conservative": 0.35,
+        "balanced": 0.18,
+        "aggressive": 0.06,
+    }
     for profile in rp["allowed"]:
         assert normalize_risk_profile(profile) == profile
 
@@ -118,6 +140,8 @@ def test_shared_bridge_contract_conformance_vectors() -> None:
     for case in vectors["valid_final_bid_cases"]:
         actual = _verify_single_execution_contract(
             case["final_bid"],
+            venue=str(case["venue"]),
+            current_highest_bid=int(case["current_highest_bid"]),
             next_legal_bid=int(case["next_legal_bid"]),
             user_hard_cap=int(case["user_hard_cap"]),
             allowed_risk_profiles=allowed_rp,
@@ -127,6 +151,8 @@ def test_shared_bridge_contract_conformance_vectors() -> None:
     for case in vectors["invalid_final_bid_cases"]:
         actual = _verify_single_execution_contract(
             case["final_bid"],
+            venue="fuhao",
+            current_highest_bid=0,
             next_legal_bid=600_000,
             user_hard_cap=5_000_000,
             allowed_risk_profiles=allowed_rp,

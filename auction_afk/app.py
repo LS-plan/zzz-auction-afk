@@ -28,6 +28,7 @@ from .const import (
     ROI_FINAL_TOP1_BID_1080,
     ROI_MY_PENDING_BID_1080,
     compute_next_legal_bid,
+    is_legal_bid_on_grid,
 )
 from .input_helper import smart_click_point, smart_tap_key
 from .nav_flow import (
@@ -78,6 +79,7 @@ from .state_parser import (
     FrameObservation,
     KafkaStatus,
     SettlementSnapshot,
+    _resolve_walk_away_ceiling,
     compute_exact_dividend,
     detect_bought_clue_this_round,
     detect_in_match_p1_skill_badge,
@@ -85,8 +87,10 @@ from .state_parser import (
     detect_lobby_equipped_agent_from_ocr_map,
     detect_phase_and_round,
     extract_lobby_coins,
+    is_decision_same_match_round_phase,
     is_decision_stale_or_busy,
     is_decision_trade_blocked,
+    is_legacy_final_bid_protocol,
     is_plausible_settlement_value,
     is_provisional_or_wait_decision,
     normalize_risk_profile,
@@ -316,7 +320,6 @@ class AuctionAfkApp(ZApplication):
         self._phase_stable_decision_received: bool = False
         self._phase_timeout_triggered: bool = False
         self._active_bridge_timeout_alert: dict[str, Any] | None = None
-        self._final_bid_uncommitted_since: float = 0.0
         self._settlement_entered_ts: float = 0.0
         self._settlement_dwell_sec: float = SETTLEMENT_FULL_BOARD_DWELL_SEC
         self._settlement_max_dwell_sec: float = SETTLEMENT_MAX_DWELL_SEC
@@ -380,11 +383,11 @@ class AuctionAfkApp(ZApplication):
         self._phase_stable_decision_received = False
         self._phase_timeout_triggered = False
         self._active_bridge_timeout_alert = None
-        self._final_bid_uncommitted_since = 0.0
         self._final_bid_stop_locked = False
         self._final_bid_stop_reason = ""
         self._last_predictor_alert_log_key = None
         self._last_predictor_alert_log_ts = 0.0
+        self._bridge.clear_decision_cache()
         self._reset_settlement_dwell_state()
 
     def _reset_settlement_dwell_state(self) -> None:
@@ -847,12 +850,14 @@ class AuctionAfkApp(ZApplication):
         decision: dict[str, Any] | None,
         phase: str,
     ) -> bool:
-        """判断预测器是否已返回非暂态稳定决策（ready=True 且非 committed=False / provisional / wait / stale / busy）。"""
+        """判断预测器是否已返回非暂态稳定决策（ready=True 且非 committed=False / provisional / wait / stale / busy / cached）。"""
         if not isinstance(decision, dict) or not decision.get("ready"):
             return False
-        if decision.get("committed") is False:
+        if decision.get("committed") is False or (
+            decision.get("contract_version") is not None and decision.get("committed") is not True
+        ):
             return False
-        if decision.get("stale") or self._bridge.last_busy:
+        if is_decision_stale_or_busy(decision) or self._bridge.last_busy or self._bridge.last_cache_reused:
             return False
         is_prov, _ = is_provisional_or_wait_decision(decision, phase)
         return not is_prov
@@ -864,7 +869,13 @@ class AuctionAfkApp(ZApplication):
         countdown_sec: int | None,
         decision: dict[str, Any] | None,
     ) -> bool:
-        """监测交互阶段是否超过 50% 时限仍未拿到稳定决策（3C.1：0s 过期/过渡态严禁触发半场超时）。"""
+        """监测交互阶段是否超过 50% 时限仍未拿到稳定决策。
+
+        v1.1.1 契约硬口径：
+        - 阶段窗口统一为 30 / 20 / 15 秒；
+        - 倒计时未知（None）或 <= 0 时，禁止由墙钟伪造 50% 告警或触发交易降级；
+        - 仅在倒计时有效（> 0）且剩余比例 <= 50% 时触发告警与降级。
+        """
         if phase not in PHASE_DURATION_DEFAULTS:
             return False
         # 倒计时 <= 0 代表已过期或过渡帧：既不初始化计时器，也不触发 50% 超时告警
@@ -901,22 +912,29 @@ class AuctionAfkApp(ZApplication):
         if self.config.strategy != "predictor_smart_play" or not self.config.enable_predictor_bridge:
             return False
 
+        # v1.1.1：倒计时未知（None）时禁止由墙钟伪造 50% 告警或触发交易降级
+        if countdown_sec is None:
+            return False
+
         if not self._phase_stable_decision_received:
             limit_sec = PHASE_DURATION_DEFAULTS[phase]
             elapsed_sec = max(0.0, now - self._phase_started_ts)
+            remaining_ratio = float(countdown_sec) / float(limit_sec)
             elapsed_over_half = elapsed_sec > (0.5 * limit_sec)
-            cd_under_half = (
+            cd_under_half_init = (
                 self._phase_initial_countdown is not None
                 and self._phase_initial_countdown > 0
-                and countdown_sec is not None
-                and countdown_sec > 0
                 and float(countdown_sec) <= (0.5 * float(self._phase_initial_countdown))
             )
-            if elapsed_over_half or cd_under_half:
+            cd_crossed_half_window = (
+                self._phase_initial_countdown is not None
+                and float(self._phase_initial_countdown) > (0.5 * float(limit_sec))
+                and remaining_ratio <= 0.5
+            )
+            if elapsed_over_half or cd_under_half_init or cd_crossed_half_window:
                 r_disp = eff_round if eff_round > 0 else "?"
-                cd_disp = countdown_sec if countdown_sec is not None else "?"
                 msg = (
-                    f"[拍卖挂机][超时告警] 第{r_disp}轮 {phase} 已过半（剩 {cd_disp}s）"
+                    f"[拍卖挂机][超时告警] 第{r_disp}轮 {phase} 已过半（剩 {countdown_sec}s）"
                     "仍未拿到预测器稳定决策，已切换本地兜底策略"
                 )
                 first_trigger = not self._phase_timeout_triggered
@@ -925,6 +943,10 @@ class AuctionAfkApp(ZApplication):
                     "active": True,
                     "phase": phase,
                     "round_num": eff_round,
+                    "remaining_sec": float(countdown_sec),
+                    "window_sec": float(limit_sec),
+                    "remaining_ratio": round(remaining_ratio, 4),
+                    "threshold_ratio": 0.5,
                     "elapsed_sec": round(elapsed_sec, 2),
                     "message": msg,
                 }
@@ -967,53 +989,98 @@ class AuctionAfkApp(ZApplication):
         return None
 
     def _build_bid_intent(self, obs: FrameObservation, inst: ActionInstruction) -> BidIntent:
-        """3A + Codex §3.3 构造不可变出价意图 BidIntent：解除 recommended_cap 对放弃线的截断，严格校验单一执行授权。"""
+        """3A + v1.1.1 统一 AFK 执行门禁构造不可变出价意图 BidIntent：解除 recommended_cap 截断并禁止 W=0/None 复活。"""
         now = time.monotonic()
         current_highest = obs.final_bid.highest_bid if obs.final_bid is not None else 0
         intended_bid = compute_next_legal_bid(current_highest, self.config.effective_arena)
-        dec = obs.predictor_decision if isinstance(obs.predictor_decision, dict) else {}
+        has_dec = isinstance(obs.predictor_decision, dict)
+        dec = obs.predictor_decision if has_dec else {}
         fb = dec.get("final_bid") if isinstance(dec.get("final_bid"), dict) else {}
 
-        walk_away = 0
-        has_walk = False
-        raw_eff_walk = fb.get("effective_walk_away_bid")
-        raw_walk = fb.get("walk_away_bid")
-        if raw_eff_walk is not None:
-            walk_away = max(0, int(raw_eff_walk))
-            has_walk = True
-        elif raw_walk is not None:
-            walk_away = max(0, int(raw_walk))
-            has_walk = True
-
         raw_target = fb.get("target_bid")
-        has_target = raw_target is not None
+        has_target = raw_target is not None and not isinstance(raw_target, bool)
         target_bid = max(0, int(raw_target)) if has_target else max(0, int(inst.target_bid or 0))
         fb_action = str(fb.get("action") or "").strip().lower()
         raw_rec_cap = fb.get("recommended_cap")
-        rec_cap = max(0, int(raw_rec_cap)) if raw_rec_cap is not None else 0
+        rec_cap = (
+            max(0, int(raw_rec_cap))
+            if (raw_rec_cap is not None and not isinstance(raw_rec_cap, bool))
+            else 0
+        )
         hard_cap = max(0, int(getattr(self.config, "max_final_bid_cap", 0) or 0))
 
-        # Codex §3.3：严禁再用展示字段 recommended_cap 截断 walk_away_bid；
-        # 仅在旧预测器（无 walk_away_bid 且无 target_bid）时向后兼容使用 recommended_cap
-        caps: list[int] = [max(0, int(inst.dynamic_bid_cap))]
-        if has_walk:
-            caps.append(walk_away)
-        elif not has_target and raw_rec_cap is not None:
-            caps.append(rec_cap)
-        if hard_cap > 0:
-            caps.append(hard_cap)
-        max_allowed = min(caps) if caps else 0
+        walk_away = 0
+        gate_blocked = False
+        has_contract_ver = bool(has_dec and dec.get("contract_version") is not None)
+        is_legacy = bool(has_dec and isinstance(dec.get("final_bid"), dict) and is_legacy_final_bid_protocol(dec, fb))
 
-        if has_target:
+        if self.config.strategy == "predictor_smart_play" and has_dec:
+            is_prov_fb, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
+            same_scope_fb, _ = is_decision_same_match_round_phase(
+                dec,
+                expected_phase="FINAL_BID",
+                expected_round=obs.round_num,
+                expected_match_epoch=self._bridge.last_match_epoch,
+                expected_session_id=self._plugin_session_id,
+                expected_match_seq=self._match_seq,
+            )
+            blocked_trade, _ = is_decision_trade_blocked(dec)
             if (
-                fb_action != "bid"
-                or target_bid <= 0
-                or target_bid > max_allowed
-                or intended_bid > target_bid
+                not dec.get("ready")
+                or dec.get("committed") is False
+                or (has_contract_ver and dec.get("committed") is not True)
+                or (has_contract_ver and dec.get("trade_allowed") is not True)
+                or is_decision_stale_or_busy(dec)
+                or is_prov_fb
+                or not same_scope_fb
+                or blocked_trade
+                or not isinstance(dec.get("final_bid"), dict)
             ):
-                max_allowed = 0
+                gate_blocked = True
             else:
-                max_allowed = min(max_allowed, target_bid)
+                w_status, w_ceiling, _ = _resolve_walk_away_ceiling(dec, fb)
+                if w_status == "positive" and w_ceiling is not None and w_ceiling > 0:
+                    walk_away = w_ceiling
+                elif w_status == "legacy":
+                    if rec_cap <= 0:
+                        gate_blocked = True
+                else:
+                    # explicit_zero 或 missing（None）严禁复活出价
+                    gate_blocked = True
+                if not is_legacy and fb_action != "bid":
+                    gate_blocked = True
+                if has_contract_ver and not has_target:
+                    gate_blocked = True
+
+        if gate_blocked:
+            max_allowed = 0
+        else:
+            # Codex §3.3 + v1.1.1：严禁再用展示字段 recommended_cap 截断 walk_away_bid；
+            # 仅在明确识别的历史旧协议（无 contract_version/action/W/target）时兼容使用 recommended_cap
+            caps: list[int] = [max(0, int(inst.dynamic_bid_cap))]
+            if walk_away > 0:
+                caps.append(walk_away)
+            elif is_legacy and raw_rec_cap is not None:
+                caps.append(rec_cap)
+            if hard_cap > 0:
+                caps.append(hard_cap)
+            max_allowed = min(caps) if caps else 0
+
+            if has_target:
+                if (
+                    fb_action != "bid"
+                    or target_bid <= 0
+                    or target_bid > max_allowed
+                    or intended_bid > target_bid
+                    or not is_legal_bid_on_grid(
+                        target_bid,
+                        self.config.effective_arena,
+                        current_highest_bid=current_highest,
+                    )
+                ):
+                    max_allowed = 0
+                else:
+                    max_allowed = min(max_allowed, target_bid)
 
         dec_id = str(dec.get("decision_id") or dec.get("decision_revision") or "")
         rem_slots = obs.final_bid.bid_chances_left if obs.final_bid is not None else None
@@ -1033,7 +1100,7 @@ class AuctionAfkApp(ZApplication):
             remaining_slots=rem_slots,
             arena_key=self.config.effective_arena,
             target_bid=target_bid,
-            strict_target_auth=has_target,
+            strict_target_auth=has_target or has_contract_ver,
         )
 
     def _recheck_final_bid_before_click(
@@ -1915,6 +1982,7 @@ class AuctionAfkApp(ZApplication):
                     start_if_offline=self.config.enable_auto_start_predictor,
                     auto_monitor=True,
                     auto_hud=True,
+                    require_v110_contract=(self.config.strategy == "predictor_smart_play"),
                 )
                 health = boot.get("health")
                 if boot.get("online") and self._bridge.requires_activation:
@@ -2400,6 +2468,9 @@ class AuctionAfkApp(ZApplication):
             enable_clue_buy_ai=False if timeout_fallback else self.config.enable_clue_buy_ai,
             enable_early_auction_rush=False if timeout_fallback else bool(getattr(self.config, "enable_early_auction_rush", False)),
             clue_already_bought=already_bought,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.BUY_CLUE_SLOT:
@@ -2536,6 +2607,9 @@ class AuctionAfkApp(ZApplication):
                 enable_ref_floor_boost=self.config.enable_ref_floor_boost,
                 match_wait_seconds=5.0,
                 enable_early_auction_rush=bool(getattr(self.config, "enable_early_auction_rush", False)),
+                expected_match_epoch=self._bridge.last_match_epoch,
+                expected_session_id=self._plugin_session_id,
+                expected_match_seq=self._match_seq,
             )
             if inst_wait.command == CommandType.TRIGGER_EARLY_AUCTION:
                 return self._execute_early_auction(obs, inst_wait)
@@ -2644,6 +2718,9 @@ class AuctionAfkApp(ZApplication):
             bid_cooldown_remaining=cooldown_rem,
             enable_clue_auction_ai=False if timeout_fallback else self.config.enable_clue_auction_ai,
             enable_early_auction_rush=False if timeout_fallback else bool(getattr(self.config, "enable_early_auction_rush", False)),
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.BID_CLUE_AUCTION:
@@ -2682,13 +2759,26 @@ class AuctionAfkApp(ZApplication):
         return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
 
     def _update_final_bid_stop_lock(self, obs: FrameObservation) -> None:
-        """Codex §3.3：记录本局终局的明确停手指令（W=0 / stop / trade_allowed=False），确保后续 None 不得复活出价。"""
+        """Codex §3.3 + v1.1.1：记录本局终局的明确停手指令（W=0 / effective_W=0 / stop / trade_allowed=False），确保后续 None 不得复活出价。"""
         if self.config.strategy != "predictor_smart_play":
             return
         dec = obs.predictor_decision
         if not isinstance(dec, dict) or not dec.get("ready"):
             return
         if is_decision_stale_or_busy(dec):
+            return
+        is_prov, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
+        if is_prov:
+            return
+        same_scope, _ = is_decision_same_match_round_phase(
+            dec,
+            expected_phase="FINAL_BID",
+            expected_round=obs.round_num,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
+        )
+        if not same_scope:
             return
         blocked, block_reason = is_decision_trade_blocked(dec)
         if blocked:
@@ -2709,9 +2799,9 @@ class AuctionAfkApp(ZApplication):
             fb_action in ("stop", "fold")
             or rec_btn == "none"
             or (rem_slots is not None and int(rem_slots) <= 0)
-            or (raw_eff_walk is not None and int(raw_eff_walk) <= 0)
-            or (raw_eff_walk is None and raw_walk is not None and int(raw_walk) <= 0)
-            or (raw_target is not None and int(raw_target) <= 0)
+            or (raw_walk is not None and not isinstance(raw_walk, bool) and int(raw_walk) <= 0)
+            or (raw_eff_walk is not None and not isinstance(raw_eff_walk, bool) and int(raw_eff_walk) <= 0)
+            or (raw_target is not None and not isinstance(raw_target, bool) and int(raw_target) <= 0)
         )
         if explicit_stop:
             self._final_bid_stop_locked = True
@@ -2720,15 +2810,24 @@ class AuctionAfkApp(ZApplication):
             )
             return
 
-        eff_w = (
-            int(raw_eff_walk)
-            if raw_eff_walk is not None
-            else (int(raw_walk) if raw_walk is not None else None)
+        if dec.get("committed") is False or (
+            dec.get("contract_version") is not None and dec.get("committed") is not True
+        ):
+            return
+
+        w_status, w_ceiling, _ = _resolve_walk_away_ceiling(dec, fb)
+        has_contract_ver = dec.get("contract_version") is not None
+        target_ok = (
+            (raw_target is not None and not isinstance(raw_target, bool) and int(raw_target) > 0)
+            if has_contract_ver
+            else (raw_target is None or (not isinstance(raw_target, bool) and int(raw_target) > 0))
         )
         has_valid_bid = (
-            (fb_action == "bid" or fb_action == "")
-            and (eff_w is not None and eff_w > 0)
-            and (raw_target is None or int(raw_target) > 0)
+            w_status == "positive"
+            and w_ceiling is not None
+            and w_ceiling > 0
+            and fb_action == "bid"
+            and target_ok
         )
         if has_valid_bid:
             self._final_bid_stop_locked = False
@@ -2786,28 +2885,56 @@ class AuctionAfkApp(ZApplication):
             want_decision and (self._bridge.last_busy or self._bridge.last_cache_reused)
         )
         dec_is_blocked, _ = is_decision_trade_blocked(obs.predictor_decision)
-        if (
-            not timeout_fallback
-            and not dec_is_stale_busy
-            and not dec_is_blocked
-            and isinstance(obs.predictor_decision, dict)
-            and obs.predictor_decision.get("committed") is False
-        ):
-            if self._final_bid_uncommitted_since <= 0.0:
-                self._final_bid_uncommitted_since = now_ts
-            allow_uncommitted = in_final_6s and ((now_ts - self._final_bid_uncommitted_since) >= 0.8)
-        else:
-            self._final_bid_uncommitted_since = 0.0
-            allow_uncommitted = False
-
-        # 2B.4 / 3B：当预测器处于 busy/stale 且未触发安全离线降级时，严禁发起新出价
-        if want_decision and not timeout_fallback and dec_is_stale_busy and not dec_is_blocked:
-            self._decision_gate.clear_pending()
-            self._log_sync("[终局安全] 预测器处于 stale/busy 状态，禁止发起新增出价，等待新鲜决策")
-            return self.round_wait(
-                status="预测器繁忙/缓存过期，等待新鲜决策",
-                wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+        dec_is_prov, dec_prov_reason = is_provisional_or_wait_decision(obs.predictor_decision, "FINAL_BID")
+        dec_same_scope, dec_scope_reason = is_decision_same_match_round_phase(
+            obs.predictor_decision,
+            expected_phase="FINAL_BID",
+            expected_round=obs.round_num,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
+        )
+        dec_uncommitted = (
+            isinstance(obs.predictor_decision, dict)
+            and (
+                obs.predictor_decision.get("committed") is False
+                or (
+                    obs.predictor_decision.get("contract_version") is not None
+                    and obs.predictor_decision.get("committed") is not True
+                )
             )
+        )
+
+        # v1.1.1 统一执行门禁：stale/busy/cached/provisional/refreshing/uncommitted/跨局决策严禁发起新出价（无任何绕过）
+        if want_decision and not timeout_fallback and not dec_is_blocked:
+            if dec_is_stale_busy:
+                self._decision_gate.clear_pending()
+                self._log_sync("[终局安全] 预测器处于 stale/busy/cached 状态，禁止发起新增出价，等待新鲜决策")
+                return self.round_wait(
+                    status="预测器繁忙/缓存过期，等待新鲜决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if dec_is_prov:
+                self._decision_gate.clear_pending()
+                self._log_sync(f"[终局安全] {dec_prov_reason or '预测器处于 provisional/refreshing 暂态'}，禁止发起新增出价")
+                return self.round_wait(
+                    status="预测器暂态刷新中，等待稳定决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if not dec_same_scope:
+                self._decision_gate.clear_pending()
+                self._log_sync(f"[终局安全] {dec_scope_reason}，禁止发起新增出价")
+                return self.round_wait(
+                    status="预测器决策局次/回合不匹配，等待新鲜决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if dec_uncommitted:
+                self._decision_gate.clear_pending()
+                self._log_sync("[终局安全] 预测器决策尚未提交(committed=False)，严禁绕过等待确认")
+                return self.round_wait(
+                    status="等待预测器终局出价决策确认",
+                    wait=_paced_wait(0.20 if in_final_6s else 0.35),
+                )
 
         self._update_final_bid_stop_lock(obs)
         cooldown_rem = max(
@@ -2826,8 +2953,10 @@ class AuctionAfkApp(ZApplication):
             match_wait_seconds=5.0,
             bid_cooldown_remaining=cooldown_rem,
             max_final_bid_cap=self.config.max_final_bid_cap,
-            allow_uncommitted_final_bid=allow_uncommitted,
             prior_stop_locked=self._final_bid_stop_locked,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.SUBMIT_MIN_BID:

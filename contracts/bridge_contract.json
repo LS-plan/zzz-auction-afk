@@ -10,7 +10,7 @@
       "display_name": "大众场",
       "aliases": ["public", "dazhong", "大众场", "大众"],
       "entry_fee": 0,
-      "opening_bid": 50000,
+      "opening_bid": 30000,
       "bid_step": 20000,
       "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
     },
@@ -19,7 +19,7 @@
       "aliases": ["upstart", "xingui", "新贵场", "新贵"],
       "entry_fee": 50000,
       "opening_bid": 250000,
-      "bid_step": 100000,
+      "bid_step": 250000,
       "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
     },
     "fuhao": {

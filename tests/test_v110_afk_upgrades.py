@@ -320,10 +320,16 @@ def test_issue2_issue3_four_error_categories_guidance_rate_limit_and_no_90min_co
     assert "稳健" in readme_text and "均衡" in readme_text and "积极" in readme_text
     assert "未启动" in readme_text and "连接超时" in readme_text and "尚未激活" in readme_text and "版本不兼容" in readme_text
 
-    # 2) 版本兼容性校验
-    ok_cur, _ = check_predictor_compatibility({"ok": True, "version": "1.1.0"})
+    # 2) 版本与契约兼容性校验（v1.1.1：智能联动要求 contract_version=="1.1.0" 与 algo_epoch==110）
+    ok_cur, _ = check_predictor_compatibility(
+        {"ok": True, "version": "1.1.0", "contract_version": "1.1.0", "algo_epoch": 110}
+    )
     assert ok_cur is True
-    ok_old, reason_old = check_predictor_compatibility({"ok": True, "version": "0.9.5"})
+    ok_missing_contract, reason_missing = check_predictor_compatibility({"ok": True, "version": "1.1.0"})
+    assert ok_missing_contract is False and "contract_version" in reason_missing
+    ok_old, reason_old = check_predictor_compatibility(
+        {"ok": True, "version": "0.9.5", "contract_version": "1.1.0", "algo_epoch": 110}
+    )
     assert ok_old is False and "0.9.5" in reason_old
     ok_flag, _ = check_predictor_compatibility({"ok": True, "bridge_compatible": False})
     assert ok_flag is False
@@ -802,8 +808,8 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     assert meta["name"] == "千王之王 · 拍卖大亨挂机助手"
     assert const.APP_NAME == "千王之王 · 拍卖大亨挂机助手"
     assert meta["cover"] == "cover.webp"
-    assert meta["version"] == "1.1.0"
-    assert meta["versionCode"] == 17
+    assert meta["version"] == "1.1.1"
+    assert meta["versionCode"] == 18
 
     cover_path = PLUGIN_REPO / "auction_afk" / "cover.webp"
     assert cover_path.is_file()
@@ -812,7 +818,7 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
 
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.0"' in pyproject
+    assert 'version = "1.1.1"' in pyproject
 
     readme = (PLUGIN_REPO / "README.md").read_text(encoding="utf-8")
     assert readme.startswith("# 千王之王 · 拍卖大亨挂机助手")

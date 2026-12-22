@@ -79,6 +79,19 @@ def compute_next_legal_bid(current_highest_bid: int, arena_key: str) -> int:
     return (cur + step) if cur > 0 else start_bid
 
 
+def is_legal_bid_on_grid(
+    bid: int,
+    arena_key: str,
+    *,
+    current_highest_bid: int = 0,
+) -> bool:
+    """校验目标出价是否严格落在当前场次/当前最高价对应的合法离散出价网格上。"""
+    step = get_arena_bid_step(arena_key)
+    origin = compute_next_legal_bid(current_highest_bid, arena_key)
+    val = int(bid)
+    return val >= origin and ((val - origin) % step == 0)
+
+
 ARENA_CLUE_AUCTION_STEPS: dict[str, int] = {
     "public": 1_000,
     "upstart": 2_000,

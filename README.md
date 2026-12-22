@@ -27,7 +27,7 @@
 如使用「预测器智能联动」模式，请先完成以下 4 步：
 
 1. **下载安装预测器**：前往预测器 GitHub Releases 下载最新版本安装包或便携包：
-   - [zzz-auction-predictor Releases](https://github.com/Secrtect/zzz-auction-predictor/releases)
+   - [zzz-auction-predictor Releases](https://github.com/zzz-auction/zzz-auction-predictor/releases)
 2. **配置游戏窗口（关键）**：
    - 将《绝区零》设置为简体中文 **`1920×1080` 窗口化**（支持放后台运行，但请保持游戏窗口**不要最小化**）。
 3. **启动并完成激活**：
