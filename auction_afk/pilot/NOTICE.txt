@@ -1,0 +1,12 @@
+拍卖大亨领拍助手 0.3.8
+本地开发的绝区零一条龙扩展。
+
+界面识别、估价与操作流程等基于 LLsetnow 的 ZenlessZoneZero-Auction-Advisor v0.9.1
+https://github.com/LLsetnow/ZenlessZoneZero-Auction-Advisor/tree/v0.9.1
+原项目及本派生版本代码按 GNU General Public License version 3 分发，见 LICENSE。
+
+本版修改日期 2026-12-15。分场版保留界面识别、设置、付款复核和完整估值浮窗。
+估值和策略建议来自配套预测器，插件核对实例、当局场次和固定金额后才允许操作。
+随包提供可修改的 Python 和 QML 源码。表格品类和带出标记模板来自 LLsetnow v0.9.1。
+本版不附带藏品识别模型、竞价模型、预测器服务器或激活材料。
+游戏及商标属于其各自权利人。
