@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import socket
 import sys
 import threading
 import time
@@ -28,7 +27,6 @@ from auction_afk.state_parser import (  # noqa: E402
     parse_shop_clue_cards_from_ocr,
     plan_next_instruction,
 )
-
 
 # ---------------------------------------------------------------------------
 # Item 1: Bridge timeout / busy=True / 3-consecutive offline / cache reuse
@@ -118,9 +116,9 @@ def test_item1_busy_and_timeout_never_offline_and_reuse_cache(monkeypatch) -> No
     assert reused is not None and reused["ready"] is True and reused["cached"] is True
     assert reused["clue_buy"]["slot"] == 1
 
-    # 2. Single socket.timeout -> MUST NOT set is_online=False, reuses <=3.0s same-round cache
+    # 2. Single TimeoutError -> MUST NOT set is_online=False, reuses <=3.0s same-round cache
     def _raise_timeout(req, timeout=1.8):
-        raise socket.timeout("timed out")
+        raise TimeoutError("timed out")
 
     monkeypatch.setattr("auction_afk.predictor_bridge.urllib.request.urlopen", _raise_timeout)
     reused_t = cli.request_decision({"phase": "CLUE_BUY", "round_num": 2})
@@ -322,6 +320,7 @@ def test_item2_in_match_anti_misexit_guard_behavior(monkeypatch) -> None:
     sys.modules.pop("auction_afk.app", None)
 
     import numpy as np
+
     from auction_afk.app import AuctionAfkApp
 
     cfg = SimpleNamespace(
@@ -439,8 +438,8 @@ def test_item3_bg_virtual_reanchors_cursor_before_down_and_up_and_fixes_dpi(monk
     fake_win32gui = SimpleNamespace(
         GetClientRect=lambda hwnd: (0, 0, 1280, 720),
         ClientToScreen=lambda hwnd, pt: (pt[0] + 100, pt[1] + 200),
-        SendMessage=lambda hwnd, msg, w, l: events.append(("SendMessage", msg)),
-        PostMessage=lambda hwnd, msg, w, l: events.append(("PostMessage", msg, l)),
+        SendMessage=lambda hwnd, msg, w, lp: events.append(("SendMessage", msg)),
+        PostMessage=lambda hwnd, msg, w, lp: events.append(("PostMessage", msg, lp)),
     )
 
     monkeypatch.setattr(ih, "_WIN32_AVAILABLE", True)

@@ -34,10 +34,147 @@ import numpy as np
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
+PREDICTOR_RELEASES_URL = "https://github.com/zzz-auction/zzz-auction-predictor/releases"
+PLUGIN_VERSION = "1.1.1"
+MIN_COMPATIBLE_PREDICTOR_VERSION = "1.1.0"
+REQUIRED_BRIDGE_CONTRACT_VERSION = "1.1.0"
+REQUIRED_ALGO_EPOCH = 110
+BRIDGE_DIAG_RATE_LIMIT_SEC = 60.0
+
 ACTIVATION_HINT = (
     "预测器尚未激活：请打开预测器，把界面上的消息码发给开发者换取签名码完成激活；"
     "或在插件设置里改用不依赖预测器的策略"
 )
+BRIDGE_DIAG_NOT_STARTED_HINT = (
+    f"本地预测器未启动或连接被拒绝（127.0.0.1:8765）：请前往 {PREDICTOR_RELEASES_URL} "
+    "下载安装并启动 zzz-auction-predictor（游戏请保持 1920×1080 窗口化且勿最小化）；"
+    "当前将按公共最低价 ref_min 保底降级运行，也可在插件设置切换不依赖预测器的策略"
+)
+BRIDGE_DIAG_TIMEOUT_HINT = (
+    "本地预测器响应超时（求解繁忙而非离线）：请稍候或检查本机 CPU/GPU 负载；"
+    "当前绝不基于过期缓存发起新出价，超时过半将自动切换本地兜底"
+)
+BRIDGE_DIAG_INCOMPATIBLE_HINT = (
+    f"本地预测器与当前插件 v{PLUGIN_VERSION} 版本不兼容：请前往 {PREDICTOR_RELEASES_URL} "
+    "升级预测器与插件至匹配的 v1.1.0+ 版本"
+)
+
+
+def _parse_semver(raw: Any) -> tuple[int, int, int] | None:
+    """解析语义化版本号（如 'v1.1.0' / '1.0.16'）为 (major, minor, patch)。"""
+    if not raw or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).strip().lstrip("vV")
+    parts = cleaned.split(".")
+    if len(parts) < 2:
+        return None
+    nums: list[int] = []
+    for p in parts[:3]:
+        digits = ""
+        for ch in p:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        nums.append(int(digits))
+    while len(nums) < 3:
+        nums.append(0)
+    return nums[0], nums[1], nums[2]
+
+
+def check_predictor_compatibility(
+    health: dict[str, Any] | None,
+    *,
+    require_v110_contract: bool = True,
+) -> tuple[bool, str]:
+    """校验预测器健康检查响应是否与当前插件版本及桥接契约兼容。"""
+    if not isinstance(health, dict):
+        return True, ""
+    if health.get("bridge_compatible") is False:
+        reason = str(health.get("incompatible_reason") or "服务端声明桥接协议不兼容")
+        return False, reason
+    remote_ver = health.get("version") or health.get("app_version")
+    parsed_remote = _parse_semver(remote_ver)
+    min_pred = _parse_semver(MIN_COMPATIBLE_PREDICTOR_VERSION)
+    if parsed_remote is not None and min_pred is not None and parsed_remote < min_pred:
+        return False, f"预测器版本 {remote_ver} 低于最低兼容要求 {MIN_COMPATIBLE_PREDICTOR_VERSION}"
+    min_plugin = health.get("min_plugin_version") or health.get("min_afk_version")
+    parsed_min_plugin = _parse_semver(min_plugin)
+    cur_plugin = _parse_semver(PLUGIN_VERSION)
+    if parsed_min_plugin is not None and cur_plugin is not None and cur_plugin < parsed_min_plugin:
+        return False, f"插件版本 {PLUGIN_VERSION} 低于预测器要求的最低插件版本 {min_plugin}"
+
+    raw_cv = health.get("contract_version")
+    raw_epoch = health.get("algo_epoch")
+    if raw_cv is None or str(raw_cv).strip() == "":
+        if require_v110_contract:
+            return (
+                False,
+                f"预测器健康响应缺少 contract_version（要求 {REQUIRED_BRIDGE_CONTRACT_VERSION}），"
+                "可能为旧版预测器，请升级至匹配的 v1.1.0+ 版本",
+            )
+    elif str(raw_cv).strip() != REQUIRED_BRIDGE_CONTRACT_VERSION:
+        return (
+            False,
+            f"预测器桥接契约版本 {raw_cv} 与要求 {REQUIRED_BRIDGE_CONTRACT_VERSION} 不匹配",
+        )
+
+    if raw_epoch is None or isinstance(raw_epoch, bool):
+        if require_v110_contract:
+            return (
+                False,
+                f"预测器健康响应缺少 algo_epoch（要求 {REQUIRED_ALGO_EPOCH}），"
+                "可能为旧版预测器，请升级至匹配的 v1.1.0+ 版本",
+            )
+    else:
+        try:
+            epoch_val = int(raw_epoch)
+        except (TypeError, ValueError):
+            return False, f"预测器算法纪元 algo_epoch={raw_epoch!r} 非法（要求 {REQUIRED_ALGO_EPOCH}）"
+        if epoch_val != REQUIRED_ALGO_EPOCH:
+            return (
+                False,
+                f"预测器算法纪元 algo_epoch={epoch_val} 与要求 {REQUIRED_ALGO_EPOCH} 不匹配",
+            )
+    return True, ""
+
+
+def _coerce_opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_predictor_timeout_alert(
+    data: dict[str, Any],
+    dec: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """从预测器响应或决策子块中提取 50% 回合无决策告警（存在且 active=True 时返回标准字典）。"""
+    containers: list[dict[str, Any]] = [data]
+    if isinstance(dec, dict):
+        containers.append(dec)
+    alert_keys = (
+        "no_decision_alert",
+        "half_round_alert",
+        "decision_timeout_alert",
+        "round_timeout_alert",
+    )
+    for obj in containers:
+        for key in alert_keys:
+            raw = obj.get(key)
+            if isinstance(raw, dict):
+                if raw.get("active") is True:
+                    return dict(raw)
+                if raw.get("active") is False:
+                    return {"active": False}
+            elif raw is True:
+                return {"active": True, "message": "预测器上报回合已过半但尚未算出建议，请准备手动操作"}
+    return None
 
 
 def _is_activation_error(exc: BaseException) -> bool:
@@ -53,11 +190,11 @@ def _is_activation_error(exc: BaseException) -> bool:
 
 def _is_timeout_error(exc: BaseException) -> bool:
     """判断异常是否为瞬时超时（socket.timeout / TimeoutError），绝不等同于预测器离线。"""
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, TimeoutError | socket.timeout):
         return True
     if isinstance(exc, urllib.error.URLError):
         reason = getattr(exc, "reason", None)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+        if isinstance(reason, TimeoutError | socket.timeout):
             return True
         if reason is not None and "timed out" in str(reason).lower():
             return True
@@ -104,6 +241,8 @@ class PredictorBridgeClient:
         self.last_decision: dict[str, Any] | None = None
         self.last_decision_ts: float = 0.0
         self._last_decision_id: str | None = None
+        self._last_decision_scope: tuple[str, int, int | None, str, int] | None = None
+        self.last_match_epoch: int | None = None
         self._last_decision_server_age_sec: float = 0.0
         self._last_decision_received_at: float = 0.0
         self.last_decision_age_sec: float = 0.0
@@ -114,6 +253,11 @@ class PredictorBridgeClient:
         self.last_settlement_hold_ms: int | None = None
         self.is_online: bool = False
         self.requires_activation: bool = False
+        self.version_incompatible: bool = False
+        self.incompatible_reason: str = ""
+        self.predictor_version: str = ""
+        self.last_error_category: str = ""
+        self.last_predictor_timeout_alert: dict[str, Any] | None = None
         self.server_needs_frame: bool | None = None
         self.last_status: str = "idle"
         self.last_busy: bool = False
@@ -129,6 +273,7 @@ class PredictorBridgeClient:
         self._async_dec_inflight: bool = False
         self._async_dec_pending: tuple[dict[str, Any], np.ndarray | None, float] | None = None
         self._spawned_proc: subprocess.Popen[Any] | None = None
+        self._diag_last_logged: dict[str, float] = {}
 
     def _discover_predictor_dir(self, configured_dir: str = "") -> Path | None:
         """定位本地 zzz-auction-predictor 项目根目录。"""
@@ -205,6 +350,19 @@ class PredictorBridgeClient:
         except Exception:
             return None
 
+    def _invoke_check_health(
+        self,
+        timeout_sec: float,
+        *,
+        require_v110_contract: bool = True,
+    ) -> dict[str, Any] | None:
+        if require_v110_contract:
+            return self.check_health(timeout_sec=timeout_sec)
+        try:
+            return self.check_health(timeout_sec=timeout_sec, require_v110_contract=False)
+        except TypeError:
+            return self.check_health(timeout_sec=timeout_sec)
+
     def ensure_backend_monitoring_and_hud(
         self,
         *,
@@ -213,9 +371,10 @@ class PredictorBridgeClient:
         auto_monitor: bool = True,
         auto_hud: bool = True,
         startup_wait_sec: float = 12.0,
+        require_v110_contract: bool = True,
     ) -> dict[str, Any]:
         """启动前自动确保：1) 后端在线（离线则静默无弹窗拉起）；2) 监控已开启；3) 默认悬浮窗已打开。"""
-        health = self.check_health(timeout_sec=0.35)
+        health = self._invoke_check_health(0.35, require_v110_contract=require_v110_contract)
         auto_started = False
         detail = ""
 
@@ -288,7 +447,10 @@ class PredictorBridgeClient:
                     deadline = time.monotonic() + max(2.0, float(startup_wait_sec))
                     while time.monotonic() < deadline:
                         time.sleep(0.5)
-                        health = self.check_health(timeout_sec=0.4)
+                        health = self._invoke_check_health(
+                            0.4,
+                            require_v110_contract=require_v110_contract,
+                        )
                         if health is not None:
                             break
                     detail = f"自动拉起({launch_label})" if health else f"已拉起但等待超时({launch_label})"
@@ -326,11 +488,61 @@ class PredictorBridgeClient:
             "hud_running": hud_running,
             "detail": detail,
             "health": health,
+            "version_incompatible": self.version_incompatible,
+            "incompatible_reason": self.incompatible_reason,
+            "error_category": self.last_error_category,
         }
+
+    def get_diagnostic_guidance(self, category: str | None = None) -> tuple[str, str]:
+        """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容」返回明确分类与可操作引导。"""
+        cat = str(category or "").strip().lower()
+        if not cat:
+            if self.requires_activation:
+                cat = "activation_required"
+            elif self.version_incompatible:
+                cat = "version_incompatible"
+            elif self.last_error_category:
+                cat = self.last_error_category
+            elif self.last_status == "timeout":
+                cat = "timeout"
+            elif not self.is_online:
+                cat = "not_started"
+        if cat == "activation_required":
+            return cat, ACTIVATION_HINT
+        if cat == "version_incompatible":
+            detail = f"（{self.incompatible_reason}）" if self.incompatible_reason else ""
+            return cat, f"{BRIDGE_DIAG_INCOMPATIBLE_HINT}{detail}"
+        if cat == "timeout":
+            return cat, BRIDGE_DIAG_TIMEOUT_HINT
+        if cat == "not_started":
+            return cat, BRIDGE_DIAG_NOT_STARTED_HINT
+        return "", ""
+
+    def should_emit_diagnostic_log(
+        self,
+        category: str,
+        *,
+        now: float | None = None,
+        rate_limit_sec: float = BRIDGE_DIAG_RATE_LIMIT_SEC,
+    ) -> tuple[bool, bool]:
+        """限频判断：返回 (should_log, is_first_occurrence)，首次全量引导、后续限频防刷屏。"""
+        cat = str(category or "").strip().lower()
+        if not cat:
+            return False, False
+        cur = time.monotonic() if now is None else float(now)
+        last_ts = self._diag_last_logged.get(cat)
+        if last_ts is None:
+            self._diag_last_logged[cat] = cur
+            return True, True
+        if (cur - last_ts) >= max(1.0, float(rate_limit_sec)):
+            self._diag_last_logged[cat] = cur
+            return True, False
+        return False, False
 
     def _record_connection_failure(self) -> None:
         """仅在连续 3 次真正连接失败（ConnectionRefused/不可达）后才判定离线。"""
         self._consecutive_conn_failures += 1
+        self.last_error_category = "not_started"
         if self._consecutive_conn_failures >= self._offline_failure_threshold:
             self.is_online = False
             self.last_status = "offline"
@@ -356,13 +568,30 @@ class PredictorBridgeClient:
         cur = time.monotonic() if now is None else float(now)
         return max(0.0, cur - self.last_decision_ts)
 
+    def clear_decision_cache(self) -> None:
+        """清空本地决策缓存及作用域键（切局、切会话或 match_epoch 变更时调用）。"""
+        self.last_decision = None
+        self.last_decision_ts = 0.0
+        self._last_decision_id = None
+        self._last_decision_scope = None
+        self._last_decision_server_age_sec = 0.0
+        self._last_decision_received_at = 0.0
+        self.last_decision_age_sec = 0.0
+
     def _get_reusable_cached_decision(
         self,
         phase: str,
         round_num: int,
         max_age_sec: float = 3.0,
+        *,
+        match_epoch: int | None = None,
+        plugin_session_id: str | None = None,
+        plugin_match_seq: int | None = None,
     ) -> dict[str, Any] | None:
-        """在预测器繁忙/瞬时超时时，复用 3.0s 内同阶段同回合的只读观测缓存（严格禁止发起新交易）。"""
+        """在预测器繁忙/瞬时超时时，复用 3.0s 内同会话/同局/同 epoch/同阶段/同回合的只读观测缓存。
+
+        返回对象强制标记 `cached=True`、`trade_allowed=False`，仅用于展示，绝不授权新出价。
+        """
         dec = self.last_decision
         if not isinstance(dec, dict) or not dec.get("ready"):
             return None
@@ -373,6 +602,36 @@ class PredictorBridgeClient:
             return None
         if int(dec.get("round_num") or 0) != int(round_num or 0):
             return None
+
+        scope_sess, scope_seq, scope_epoch = (
+            (self._last_decision_scope[0], self._last_decision_scope[1], self._last_decision_scope[2])
+            if self._last_decision_scope is not None
+            else ("", 0, None)
+        )
+        cached_sess = str(dec.get("plugin_session_id") or scope_sess or "").strip()
+        cached_seq = _coerce_opt_int(dec.get("plugin_match_seq"))
+        if cached_seq is None:
+            cached_seq = scope_seq
+        cached_epoch = _coerce_opt_int(dec.get("match_epoch"))
+        if cached_epoch is None:
+            cached_epoch = scope_epoch
+
+        req_sess = str(plugin_session_id or "").strip()
+        if (req_sess or cached_sess) and req_sess != cached_sess:
+            return None
+
+        req_seq = _coerce_opt_int(plugin_match_seq) or 0
+        eff_cached_seq = int(cached_seq or 0)
+        if (req_seq > 0 or eff_cached_seq > 0) and req_seq != eff_cached_seq:
+            return None
+
+        req_epoch = _coerce_opt_int(match_epoch)
+        if req_epoch is not None:
+            if cached_epoch is None or cached_epoch != req_epoch:
+                return None
+        elif cached_epoch is not None and self.last_match_epoch is not None and cached_epoch != self.last_match_epoch:
+            return None
+
         reused = dict(dec)
         reused["cached"] = True
         reused["busy"] = True
@@ -385,13 +644,19 @@ class PredictorBridgeClient:
         self.last_decision_age_sec = age_now
         return reused
 
-    def apply_server_feedback(self, data: dict[str, Any]) -> None:
+    def apply_server_feedback(
+        self,
+        data: dict[str, Any],
+        *,
+        request_scope: tuple[str, int, int | None] | None = None,
+    ) -> None:
         """按 Predictor 返回的 recommended_interval_sec 动态伸缩采信推送频率（0.25s~3.0s）。
 
-        关键并发安全契约（2B.4）：
+        关键并发安全契约（2B.4 + v1.1.1 跨局缓存隔离）：
         - 仅真正新鲜、非 busy、非 stale、非 provisional 的新决策允许刷新 `last_decision_ts`。
         - 相同 `decision_id` / `decision_revision` 重复返回或 `busy=True` / `stale=True` 严禁重置证据时间戳，
           真实年龄严格按 `age_now = server_age + local_elapsed` 单调递增。
+        - 观测到新的 `match_epoch` 时立即清空上一局的决策缓存，禁止跨局复用。
         """
         self.is_online = True
         self._consecutive_conn_failures = 0
@@ -409,8 +674,28 @@ class PredictorBridgeClient:
                 pass
         if "needs_frame" in data:
             self.server_needs_frame = bool(data.get("needs_frame"))
+        if data.get("bridge_compatible") is False:
+            self.version_incompatible = True
+            self.incompatible_reason = str(data.get("incompatible_reason") or "服务端桥接协议不兼容")
+            self.last_error_category = "version_incompatible"
         is_busy = bool(data.get("busy"))
         dec = data.get("decision")
+        top_epoch = _coerce_opt_int(data.get("match_epoch"))
+        dec_epoch = _coerce_opt_int(dec.get("match_epoch")) if isinstance(dec, dict) else None
+        observed_epoch = dec_epoch if dec_epoch is not None else top_epoch
+        if observed_epoch is not None:
+            if self.last_match_epoch is not None and observed_epoch != self.last_match_epoch:
+                self.clear_decision_cache()
+            self.last_match_epoch = observed_epoch
+        pred_alert = _extract_predictor_timeout_alert(
+            data,
+            dec if isinstance(dec, dict) else None,
+        )
+        if isinstance(pred_alert, dict):
+            if pred_alert.get("active"):
+                self.last_predictor_timeout_alert = pred_alert
+            else:
+                self.last_predictor_timeout_alert = None
         if isinstance(dec, dict) and dec.get("ready"):
             now = time.monotonic()
             server_age_sec = self._extract_server_age_sec(dec)
@@ -422,6 +707,21 @@ class PredictorBridgeClient:
             )
             dec_id = str(dec.get("decision_id") or dec.get("decision_revision") or "").strip()
             same_decision_id = bool(dec_id and self._last_decision_id and dec_id == self._last_decision_id)
+            req_sess, req_seq, req_epoch = request_scope if request_scope is not None else ("", 0, None)
+            eff_sess = str(dec.get("plugin_session_id") or data.get("plugin_session_id") or req_sess or "").strip()
+            eff_seq = _coerce_opt_int(dec.get("plugin_match_seq"))
+            if eff_seq is None:
+                eff_seq = _coerce_opt_int(data.get("plugin_match_seq"))
+            if eff_seq is None:
+                eff_seq = int(req_seq or 0)
+            eff_epoch = observed_epoch if observed_epoch is not None else req_epoch
+            dec_scope = (
+                eff_sess,
+                int(eff_seq or 0),
+                eff_epoch,
+                str(dec.get("phase") or ""),
+                int(dec.get("round_num") or 0),
+            )
 
             if is_busy or is_stale or is_provisional:
                 # 严禁在 busy/stale/provisional 返回时延长已有缓存寿命
@@ -431,8 +731,8 @@ class PredictorBridgeClient:
                     self.last_decision_age_sec = max(0.0, now - self.last_decision_ts)
                 else:
                     self.last_decision_age_sec = server_age_sec
-            elif same_decision_id and self.last_decision_ts > 0.0:
-                # 同一 decision_id 重复返回：仅更新最近收到时间，绝不重置证据生成时间
+            elif same_decision_id and self.last_decision_ts > 0.0 and self._last_decision_scope == dec_scope:
+                # 同一作用域与同一 decision_id 重复返回：仅更新最近收到时间，绝不重置证据生成时间
                 self.last_decision = dec
                 self._last_decision_received_at = now
                 self._last_decision_server_age_sec = max(self._last_decision_server_age_sec, server_age_sec)
@@ -443,6 +743,7 @@ class PredictorBridgeClient:
                 # 真正新鲜的新决策：以 (now - server_age_sec) 作为跨进程证据生成起点
                 self.last_decision = dec
                 self._last_decision_id = dec_id or None
+                self._last_decision_scope = dec_scope
                 self._last_decision_server_age_sec = server_age_sec
                 self._last_decision_received_at = now
                 self.last_decision_ts = now - server_age_sec
@@ -494,7 +795,12 @@ class PredictorBridgeClient:
         data = self._get_json(self.telemetry_summary_url, timeout_sec=timeout_sec)
         return data if isinstance(data, dict) else None
 
-    def check_health(self, timeout_sec: float = 0.25) -> dict[str, Any] | None:
+    def check_health(
+        self,
+        timeout_sec: float = 0.25,
+        *,
+        require_v110_contract: bool = True,
+    ) -> dict[str, Any] | None:
         """快速探活本地预测器服务端，返回服务状态或 None。"""
         try:
             req = urllib.request.Request(self.health_url, method="GET")
@@ -505,11 +811,34 @@ class PredictorBridgeClient:
                     self._consecutive_conn_failures = 0
                     self.is_online = bool(data.get("ok"))
                     self.requires_activation = bool(data.get("requires_activation"))
+                    self.predictor_version = str(
+                        data.get("version") or data.get("app_version") or ""
+                    ).strip()
+                    compat_ok, compat_reason = check_predictor_compatibility(
+                        data,
+                        require_v110_contract=require_v110_contract,
+                    )
+                    self.version_incompatible = not compat_ok
+                    self.incompatible_reason = compat_reason
+                    if self.requires_activation:
+                        self.last_error_category = "activation_required"
+                    elif self.version_incompatible:
+                        self.last_error_category = "version_incompatible"
+                    else:
+                        self.last_error_category = ""
                     return data
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 self.is_online = False
-            elif not _is_timeout_error(exc):
+                if exc.code in (404, 426):
+                    self.version_incompatible = True
+                    self.incompatible_reason = f"预测器健康接口返回 HTTP {exc.code}"
+                    self.last_error_category = "version_incompatible"
+                else:
+                    self.last_error_category = "not_started"
+            elif _is_timeout_error(exc):
+                self.last_error_category = "timeout"
+            else:
                 self._record_connection_failure()
         return None
 
@@ -548,6 +877,17 @@ class PredictorBridgeClient:
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         req_phase = str(req_payload.get("phase") or "")
         req_round = int(req_payload.get("round_num") or 0)
+        req_sess = str(req_payload.get("plugin_session_id") or "").strip()
+        req_seq = _coerce_opt_int(req_payload.get("plugin_match_seq")) or 0
+        req_epoch = _coerce_opt_int(req_payload.get("match_epoch"))
+        if self._last_decision_scope is not None:
+            c_sess, c_seq, c_epoch, _, _ = self._last_decision_scope
+            if (
+                ((req_sess or c_sess) and req_sess != c_sess)
+                or ((req_seq > 0 or c_seq > 0) and req_seq != c_seq)
+                or (req_epoch is not None and c_epoch is not None and req_epoch != c_epoch)
+            ):
+                self.clear_decision_cache()
         self.last_busy = False
         self.last_cache_reused = False
         t0 = time.perf_counter()
@@ -566,13 +906,33 @@ class PredictorBridgeClient:
                     self.requires_activation = False
                     self._consecutive_conn_failures = 0
                     self.is_online = True
+                    if not self.version_incompatible:
+                        self.last_error_category = ""
                     is_busy = bool(data.get("busy"))
                     self.last_busy = is_busy
-                    self.apply_server_feedback(data)
+                    self.apply_server_feedback(
+                        data,
+                        request_scope=(req_sess, req_seq, req_epoch),
+                    )
                     self._last_sent_ts = time.monotonic()
                     dec = data.get("decision")
+                    resp_epoch = _coerce_opt_int(data.get("match_epoch"))
+                    eff_req_epoch = req_epoch if req_epoch is not None else resp_epoch
                     if isinstance(dec, dict) and dec.get("ready"):
                         dec_out = dict(dec)
+                        dec_epoch = _coerce_opt_int(dec_out.get("match_epoch"))
+                        dec_sess = str(dec_out.get("plugin_session_id") or "").strip()
+                        dec_seq = _coerce_opt_int(dec_out.get("plugin_match_seq")) or 0
+                        dec_phase = str(dec_out.get("phase") or "")
+                        dec_round = _coerce_opt_int(dec_out.get("round_num")) or 0
+                        scope_mismatch = bool(
+                            (dec_phase and req_phase and dec_phase != req_phase)
+                            or (dec_round > 0 and req_round > 0 and dec_round != req_round)
+                            or (req_epoch is not None and dec_epoch is not None and dec_epoch != req_epoch)
+                            or (resp_epoch is not None and dec_epoch is not None and dec_epoch != resp_epoch)
+                            or (req_sess and dec_sess and dec_sess != req_sess)
+                            or (req_seq > 0 and dec_seq > 0 and dec_seq != req_seq)
+                        )
                         server_age_sec = self._extract_server_age_sec(dec_out)
                         age_now = (
                             self.get_decision_age_sec()
@@ -582,7 +942,10 @@ class PredictorBridgeClient:
                         eff_age = max(server_age_sec, age_now if (is_busy or dec_out.get("stale")) else server_age_sec)
                         self.last_status = "busy" if is_busy else "ok"
                         if is_busy:
-                            # 服务端 busy 时严禁发起新交易，且不得刷新决策年龄
+                            # 服务端 busy 时严禁发起新交易，且不得跨局/跨回合复用或刷新决策年龄
+                            if scope_mismatch or eff_age > 3.0:
+                                return None
+                            dec_out["cached"] = True
                             dec_out["busy"] = True
                             dec_out["stale"] = True
                             dec_out["trade_allowed"] = False
@@ -591,9 +954,13 @@ class PredictorBridgeClient:
                             )
                             dec_out["decision_age_ms"] = round(eff_age * 1000.0)
                             self.last_cache_reused = True
-                            if eff_age > 3.0:
-                                return None
                             return dec_out
+                        if scope_mismatch:
+                            dec_out["stale"] = True
+                            dec_out["trade_allowed"] = False
+                            dec_out["trade_block_reason"] = str(
+                                dec_out.get("trade_block_reason") or "decision_scope_mismatch"
+                            )
                         if dec_out.get("stale") or server_age_sec > 3.0:
                             dec_out["stale"] = True
                             dec_out["trade_allowed"] = False
@@ -620,7 +987,14 @@ class PredictorBridgeClient:
                         return dec_out
                     if is_busy:
                         self.last_status = "busy"
-                        cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
+                        cached = self._get_reusable_cached_decision(
+                            req_phase,
+                            req_round,
+                            max_age_sec=3.0,
+                            match_epoch=eff_req_epoch,
+                            plugin_session_id=req_sess,
+                            plugin_match_seq=req_seq,
+                        )
                         if cached is not None:
                             self.last_cache_reused = True
                             return cached
@@ -634,15 +1008,31 @@ class PredictorBridgeClient:
                 self.requires_activation = True
                 self._consecutive_conn_failures = 0
                 self.last_status = "activation_required"
+                self.last_error_category = "activation_required"
             elif isinstance(exc, urllib.error.HTTPError):
                 self.is_online = False
                 self.requires_activation = False
-                self.last_status = "http_error"
+                if exc.code in (404, 426):
+                    self.version_incompatible = True
+                    self.incompatible_reason = f"预测器桥接接口返回 HTTP {exc.code}"
+                    self.last_status = "version_incompatible"
+                    self.last_error_category = "version_incompatible"
+                else:
+                    self.last_status = "http_error"
+                    self.last_error_category = "not_started"
             elif _is_timeout_error(exc):
-                # 单次或偶发超时绝不置 is_online=False，仅返回只读 stale 缓存（严禁新交易）
+                # 单次或偶发超时绝不置 is_online=False，仅返回同局只读 cached 缓存（严禁新交易）
                 self.last_busy = True
                 self.last_status = "timeout"
-                cached = self._get_reusable_cached_decision(req_phase, req_round, max_age_sec=3.0)
+                self.last_error_category = "timeout"
+                cached = self._get_reusable_cached_decision(
+                    req_phase,
+                    req_round,
+                    max_age_sec=3.0,
+                    match_epoch=req_epoch,
+                    plugin_session_id=req_sess,
+                    plugin_match_seq=req_seq,
+                )
                 if cached is not None:
                     self.last_cache_reused = True
                     return cached

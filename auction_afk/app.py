@@ -28,9 +28,43 @@ from .const import (
     ROI_FINAL_TOP1_BID_1080,
     ROI_MY_PENDING_BID_1080,
     compute_next_legal_bid,
+    is_legal_bid_on_grid,
 )
 from .input_helper import smart_click_point, smart_tap_key
-from .predictor_bridge import ACTIVATION_HINT, PredictorBridgeClient
+from .nav_flow import (
+    ROOM_ERROR_MAX_RETRIES,
+    ROOM_ERROR_MODAL_BTN_RECT_1080,
+    execute_enter_auction_lobby,
+    find_kicked_return_button,
+    find_room_error_popup_button,
+    handle_in_match_overlay,
+    handle_kicked_return_popup,
+    handle_room_error_popup,
+)
+from .predictor_bridge import (
+    ACTIVATION_HINT,
+    BRIDGE_DIAG_RATE_LIMIT_SEC,
+    PredictorBridgeClient,
+)
+from .settlement_accounting import (
+    SETTLEMENT_FULL_BOARD_DWELL_SEC,
+    SETTLEMENT_MAX_DWELL_SEC,
+    STRATEGY_DISPLAY_NAMES,
+    backfill_ledger_entry_from_predictor,
+    finalize_and_flush_match_entry,
+    flush_pending_match_entries,
+    format_compact_profit_summary,
+    format_millions,
+    format_profit_report,
+    format_wan,
+    is_predictor_settlement_locked,
+    latest_ledger_settlement_snapshot,
+    push_profit_notify,
+    reconcile_lobby_balance_pnl,
+    resolve_authoritative_settlement_fields,
+    settlement_info_matches_current_match,
+    sync_session_stats_from_ledger,
+)
 from .state_parser import (
     AGENT_OCR_NAMES,
     ARENA_DISPLAY_NAMES,
@@ -45,15 +79,21 @@ from .state_parser import (
     FrameObservation,
     KafkaStatus,
     SettlementSnapshot,
+    _resolve_walk_away_ceiling,
     compute_exact_dividend,
     detect_bought_clue_this_round,
+    detect_in_match_p1_skill_badge,
     detect_lobby_equipped_agent,
+    detect_lobby_equipped_agent_from_ocr_map,
     detect_phase_and_round,
     extract_lobby_coins,
+    is_decision_same_match_round_phase,
     is_decision_stale_or_busy,
     is_decision_trade_blocked,
+    is_legacy_final_bid_protocol,
     is_plausible_settlement_value,
     is_provisional_or_wait_decision,
+    normalize_risk_profile,
     parse_countdown_seconds,
     parse_currency_value,
     parse_draft_bid_amount,
@@ -87,18 +127,19 @@ if TYPE_CHECKING:
 
 StatsWriter = Callable[[str, str, bool, bool, int], None]
 
-STRATEGY_DISPLAY_NAMES: dict[str, str] = {
-    "predictor_smart_play": "预测器智能联动",
-    "public_snipe_20w": "大众场跟拍收手",
-    "pure_afk_dividend": "纯挂机吃分红",
-    "smart_floor_arbitrage": "智能保底捡漏",
-    "nicole_pressure_310w": "富豪场妮可压分",
-}
-
-# 结算页满帧展开最短停留时间（秒），避免未展开完就点下一步导致丢帧或动画期误读
-SETTLEMENT_FULL_BOARD_DWELL_SEC: float = 2.0
-# 结算页盲盒价值滚动计数器等待稳态上限（秒），防 OCR 漏读时无限停留
-SETTLEMENT_MAX_DWELL_SEC: float = 4.5
+# Re-export extracted constants & format helpers for backward compatibility
+_format_wan = format_wan
+_format_millions = format_millions
+__all__ = [
+    "AuctionAfkApp",
+    "ROOM_ERROR_MAX_RETRIES",
+    "ROOM_ERROR_MODAL_BTN_RECT_1080",
+    "SETTLEMENT_FULL_BOARD_DWELL_SEC",
+    "SETTLEMENT_MAX_DWELL_SEC",
+    "STRATEGY_DISPLAY_NAMES",
+    "_format_millions",
+    "_format_wan",
+]
 
 # 终局退出/结算/弹窗哨兵关键词（只要命中任一，立刻失效 BidIntent 并退出终局快路径）
 _FINAL_BID_EXIT_TOKENS: tuple[str, ...] = (
@@ -158,24 +199,6 @@ def _offset_ocr_map(ocr_map: dict, dx_px: int, dy_px: int) -> dict:
     return shifted
 
 
-def _format_wan(value: int, *, signed: bool = False) -> str:
-    """将金额格式化为易读中文万位表示（如 269.7万 / +32.5万 / -15.3万）。"""
-    sign = ("+" if value >= 0 else "-") if signed else ("-" if value < 0 else "")
-    abs_val = abs(int(value))
-    if abs_val >= 10_000:
-        return f"{sign}{abs_val / 10_000.0:.1f}万"
-    return f"{sign}{abs_val:,}"
-
-
-def _format_millions(value: int, *, signed: bool = False) -> str:
-    """将持币余额格式化为 M/万 缩写（如 4.45M / +1.18M）。"""
-    sign = ("+" if value >= 0 else "-") if signed else ("-" if value < 0 else "")
-    abs_val = abs(int(value))
-    if abs_val >= 1_000_000:
-        return f"{sign}{abs_val / 1_000_000.0:.2f}M"
-    return _format_wan(value, signed=signed)
-
-
 class AuctionAfkApp(ZApplication):
     """拍卖大亨全自动游玩与挂机 12 节点状态机（新贵场·叶瞬光 × 本地预测器双端闭环）。
 
@@ -215,6 +238,14 @@ class AuctionAfkApp(ZApplication):
         self.match_final_bids: int = 0
         self.agent_switch_done: bool = False
         self.agent_switch_attempts: int = 0
+        self.observed_equipped_agent: str | None = None
+        self.observed_agent_confirmed: bool = False
+        self.room_error_retry_count: int = 0
+        self._room_error_max_retries: int = ROOM_ERROR_MAX_RETRIES
+        self._final_bid_stop_locked: bool = False
+        self._final_bid_stop_reason: str = ""
+        self._last_predictor_alert_log_key: tuple[int, int, str] | None = None
+        self._last_predictor_alert_log_ts: float = 0.0
         self.early_bid_triggered: bool = False
         self.last_early_rush_click_ts: float = 0.0
         self.match_kafka_seat: int | None = None
@@ -289,7 +320,6 @@ class AuctionAfkApp(ZApplication):
         self._phase_stable_decision_received: bool = False
         self._phase_timeout_triggered: bool = False
         self._active_bridge_timeout_alert: dict[str, Any] | None = None
-        self._final_bid_uncommitted_since: float = 0.0
         self._settlement_entered_ts: float = 0.0
         self._settlement_dwell_sec: float = SETTLEMENT_FULL_BOARD_DWELL_SEC
         self._settlement_max_dwell_sec: float = SETTLEMENT_MAX_DWELL_SEC
@@ -353,7 +383,11 @@ class AuctionAfkApp(ZApplication):
         self._phase_stable_decision_received = False
         self._phase_timeout_triggered = False
         self._active_bridge_timeout_alert = None
-        self._final_bid_uncommitted_since = 0.0
+        self._final_bid_stop_locked = False
+        self._final_bid_stop_reason = ""
+        self._last_predictor_alert_log_key = None
+        self._last_predictor_alert_log_ts = 0.0
+        self._bridge.clear_decision_cache()
         self._reset_settlement_dwell_state()
 
     def _reset_settlement_dwell_state(self) -> None:
@@ -401,7 +435,8 @@ class AuctionAfkApp(ZApplication):
                 "phase": phase,
                 "round_num": 0,
                 "arena": self.config.effective_arena,
-                "agent_id": self._effective_agent_id(),
+                "agent_id": self._confirmed_agent_id(),
+                "risk_profile": normalize_risk_profile(self.config.predictor_risk_profile),
                 "plugin_session_id": self._plugin_session_id,
                 "plugin_match_seq": self._match_seq,
                 "lobby_balance": self.session_latest_coins,
@@ -414,65 +449,16 @@ class AuctionAfkApp(ZApplication):
         *,
         last_settlement: SettlementSnapshot | None = None,
     ) -> str:
-        """生成清晰可读的中文收益战报正文。"""
-        arena_cn = ARENA_DISPLAY_NAMES.get(self.config.effective_arena, self.config.effective_arena)
-        strategy_cn = STRATEGY_DISPLAY_NAMES.get(self.config.strategy, self.config.strategy)
-        lines = [
-            f"【拍卖大亨收益战报】{arena_cn} · {strategy_cn}",
-            (
-                f"已完成：{self.completed_matches} 局"
-                f"（获拍 {self.session_won_matches} 局 / 分红 {self.session_dividend_matches} 局）"
-            ),
-        ]
-        if last_settlement is not None:
-            val_str = (
-                _format_wan(last_settlement.actual_value)
-                if is_plausible_settlement_value(
-                    last_settlement.actual_value,
-                    self.config.effective_arena,
-                )
-                else "待核对"
-            )
-            match_line = (
-                f"本局实值：{val_str} | "
-                f"本局盈亏：{_format_wan(last_settlement.net_delta, signed=True)}"
-            )
-            if last_settlement.won and last_settlement.winner_cost > 0:
-                match_line += f" | 获拍花费：{_format_wan(last_settlement.winner_cost)}"
-            elif last_settlement.dividend_triggered:
-                match_line += "（分红）"
-            lines.append(match_line)
-        lines.append(
-            f"累计净盈亏：{_format_wan(self.session_net_delta, signed=True)}"
-            f"（最高 {_format_wan(self.session_best_delta, signed=True)} / "
-            f"最低 {_format_wan(self.session_worst_delta, signed=True)}）"
+        """生成清晰可读的中文收益战报正文（委托至 settlement_accounting）。"""
+        return format_profit_report(
+            self,
+            last_settlement=last_settlement,
+            strategy_display_names=STRATEGY_DISPLAY_NAMES,
         )
-        if self.session_start_coins is not None and self.session_latest_coins is not None:
-            coin_diff = self.session_latest_coins - self.session_start_coins
-            lines.append(
-                f"持有硬币：{_format_millions(self.session_start_coins)} → "
-                f"{_format_millions(self.session_latest_coins)}"
-                f"（净变动 {_format_millions(coin_diff, signed=True)}）"
-            )
-        elif self.session_latest_coins is not None:
-            lines.append(f"持有硬币：{_format_millions(self.session_latest_coins)}")
-        return "\n".join(lines)
 
     def _format_compact_profit_summary(self) -> str:
-        """生成紧凑单行收益摘要（拼入 finish_all 状态文本，供 @node_notify detail 携带）。"""
-        parts = [
-            f"已完成 {self.completed_matches} 局",
-            f"获拍 {self.session_won_matches} / 分红 {self.session_dividend_matches}",
-            f"净盈亏 {_format_wan(self.session_net_delta, signed=True)}",
-        ]
-        if self.session_start_coins is not None and self.session_latest_coins is not None:
-            coin_diff = self.session_latest_coins - self.session_start_coins
-            parts.append(
-                f"硬币 {_format_millions(self.session_start_coins)}→"
-                f"{_format_millions(self.session_latest_coins)}"
-                f"({_format_millions(coin_diff, signed=True)})"
-            )
-        return " | ".join(parts)
+        """生成紧凑单行收益摘要（委托至 settlement_accounting）。"""
+        return format_compact_profit_summary(self)
 
     def _push_profit_notify(
         self,
@@ -480,40 +466,13 @@ class AuctionAfkApp(ZApplication):
         trigger: str,
         last_settlement: SettlementSnapshot | None = None,
     ) -> bool:
-        """通过 OneDragon 原生 push_service 推送会期收益战报；关闭或不可用时静默跳过。"""
-        interval = int(getattr(self.config, "profit_notify_interval", 5))
-        if interval < 0:
-            return False
-        if trigger == "interval":
-            # 达到目标局数时由 finish_all 统一发送唯一一份完整终局战报，避免末尾连发两条冲突推送
-            if self._check_target_reached():
-                return False
-            if interval <= 0 or self.completed_matches <= 0 or (self.completed_matches % interval) != 0:
-                return False
-
-        notify_config = getattr(self.ctx, "notify_config", None)
-        if not bool(getattr(notify_config, "enable_notify", False)):
-            return False
-
-        push_service = getattr(self.ctx, "push_service", None)
-        if push_service is None or not callable(getattr(push_service, "push_async", None)):
-            return False
-
-        push_cfg = getattr(push_service, "push_config", None)
-        send_img = bool(getattr(push_cfg, "send_image", False))
-        title = str(getattr(notify_config, "title", None) or "拍卖大亨收益战报")
-        content = self._format_profit_report(last_settlement=last_settlement)
-
-        try:
-            push_service.push_async(
-                title=title,
-                content=content,
-                image=self.last_screenshot if send_img else None,
-            )
-            return True
-        except Exception as exc:
-            log.warning(f"[拍卖挂机][通知] 推送收益战报失败（已忽略）: {exc}")
-            return False
+        """通过 OneDragon 原生 push_service 推送会期收益战报（委托至 settlement_accounting）。"""
+        return push_profit_notify(
+            self,
+            trigger=trigger,
+            last_settlement=last_settlement,
+            logger=log,
+        )
 
     def _ocr_single_line(self, rect_1080: tuple[int, int, int, int]) -> str:
         """优先调用一条龙单行极速 OCR（run_ocr_single_line strict_one_line=True），低版本自动降级。"""
@@ -673,10 +632,68 @@ class AuctionAfkApp(ZApplication):
         return False
 
     def _effective_agent_id(self) -> str | None:
+        """返回用户配置期望选择的代理人 ID（仅用于选人意图，不等同于实际观测已装备角色）。"""
         if self.config.strategy == "nicole_pressure_310w":
             return "nicole"
         ag = self.config.preferred_agent
         return ag if ag and ag != "keep" else None
+
+    def _desired_agent_id(self) -> str | None:
+        """用户配置期望选择的代理人 ID（与实际观测装备角色严格解耦）。"""
+        return self._effective_agent_id()
+
+    def _confirmed_agent_id(self) -> str | None:
+        """仅返回经技能徽章 ROI 明确确认的实际已装备代理人 ID；未确认或冲突一律返回 None。"""
+        if self.observed_agent_confirmed and self.observed_equipped_agent:
+            return self.observed_equipped_agent
+        return None
+
+    def _emit_bridge_diagnostic(
+        self,
+        category: str | None = None,
+        *,
+        rate_limit_sec: float = BRIDGE_DIAG_RATE_LIMIT_SEC,
+    ) -> bool:
+        """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容」输出首次全量引导，后续限频防刷屏。"""
+        cat, guidance = self._bridge.get_diagnostic_guidance(category)
+        if not cat or not guidance:
+            return False
+        should_log, is_first = self._bridge.should_emit_diagnostic_log(
+            cat,
+            rate_limit_sec=rate_limit_sec,
+        )
+        if not should_log:
+            return False
+        if is_first:
+            log.warning(f"[拍卖挂机][预测器诊断][{cat}] {guidance}")
+        else:
+            log.warning(
+                f"[拍卖挂机][预测器诊断][{cat}] 预测器仍处于 {cat} 状态"
+                f"（RTT={self._bridge.last_rtt_ms:.0f}ms，限频提醒）"
+            )
+        return True
+
+    def _consume_predictor_timeout_alert(self, phase: str, round_num: int) -> bool:
+        """消费预测器上报的 50% 回合无决策告警并做限频日志提示。"""
+        alert = self._bridge.last_predictor_timeout_alert
+        if not isinstance(alert, dict) or not alert.get("active"):
+            return False
+        eff_round = int(round_num or (4 if phase == "FINAL_BID" else 0))
+        key = (self._match_seq, eff_round, phase)
+        now = time.monotonic()
+        if (
+            self._last_predictor_alert_log_key == key
+            and (now - self._last_predictor_alert_log_ts) < 10.0
+        ):
+            return True
+        self._last_predictor_alert_log_key = key
+        self._last_predictor_alert_log_ts = now
+        msg = str(
+            alert.get("message")
+            or f"第{eff_round or '?'}轮 {phase} 回合已过半但尚未算出建议，请准备手动操作"
+        )
+        log.warning(f"[拍卖挂机][50%无决策告警] {msg}")
+        return True
 
     def _log_phase_change(self, phase: str, round_num: int, full_texts: list[str], extra: str = "") -> None:
         key = (phase, round_num)
@@ -777,130 +794,24 @@ class AuctionAfkApp(ZApplication):
         return False, ""
 
     def _handle_in_match_overlay(self, obs: FrameObservation) -> OperationRoundResult | None:
-        """统一处理局内弹窗/误点头像玩家详情/提前抢拍横幅，保持在局内绝不误退。"""
-        if obs.phase == "TRANSITION":
-            self.unknown_streak = 0
-            self._log_sync(f"[局内过渡] 第{obs.round_num or '?'}回合三段式横幅过渡中，原地静默等待")
-            return self.round_wait(status="回合横幅过渡等待", wait=0.4)
-
-        if obs.phase == "IN_MATCH_CONFIRM_POPUP":
-            self.unknown_streak = 0
-            self._log_sync("[局内弹窗] 检测到「当前已是最高出价/已达出价上限」弹窗，点击「确定」关闭", force=True)
-            self._click_ocr_or_area(
-                ("确定", "确认"),
-                reuse_ocr_map=self._last_ocr_map,
-                press_time=0.20,
-            )
-            return self.round_wait(status="已关闭局内提示弹窗", wait=0.8)
-
-        if obs.phase == "PLAYER_DETAIL_POPUP":
-            self.unknown_streak = 0
-            self._log_sync("[局内弹窗] 检测到「玩家详情」弹窗，点击关闭/空白区域返回对局", force=True)
-            closed = self._click_ocr_or_area(
-                ("关闭",),
-                reuse_ocr_map=self._last_ocr_map,
-                press_time=0.20,
-            )
-            if not closed:
-                # 右上角安全空白区域（远离左侧 1P~4P 头像与底部按钮）
-                smart_click_point(
-                    self.ctx,
-                    Point(1780, 120),
-                    prefer_bg_virtual=self.config.enable_bg_virtual_click,
-                    press_time=0.18,
-                    target_label="safe_blank:close_player_detail",
-                )
-            return self.round_wait(status="已关闭玩家详情弹窗", wait=0.8)
-
-        if obs.phase == "EARLY_RUSH_BANNER":
-            self.unknown_streak = 0
-            self.early_bid_triggered = True
-            self._log_sync("[局内过渡] 检测到提前抢拍横幅（即将进入终拍），原地等待过渡完成", force=True)
-            return self.round_wait(status="提前抢拍过渡等待终拍", wait=0.8)
-
-        if obs.phase == "EARLY_RUSH_CONFIRM_MODAL":
-            self.unknown_streak = 0
-            self._log_sync("[指令] 提前竞拍二次确认弹窗：点击「确认」", force=True)
-            ok = self._click_ocr_or_area(
-                ("确认", "确定"),
-                reuse_ocr_map=self._last_ocr_map,
-                press_time=0.20,
-            )
-            if ok:
-                self.early_bid_triggered = True
-            return self.round_wait(status="已确认提前竞拍", wait=1.0)
-
-        return None
+        """统一处理局内弹窗/误点头像玩家详情/提前抢拍横幅（委托至 nav_flow）。"""
+        return handle_in_match_overlay(self, obs, click_fn=smart_click_point)
 
     def _find_kicked_return_button(self, ocr_map: dict) -> tuple[str, Point] | None:
-        """从顶号/断线弹窗 OCR 框中安全定位「返回」/「确认」按钮，避开左上角导航返回键与正文长句。"""
-        if not ocr_map:
-            return None
-        img = self.last_screenshot
-        h, w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
-        sx, sy = REF_W / float(w), REF_H / float(h)
-
-        exact_targets = ("返回", "返回登录", "确认", "确定")
-        sub_targets = ("返回", "确认", "确定")
-
-        for exact_only, targets in ((True, exact_targets), (False, sub_targets)):
-            for kw in targets:
-                for text, mrl in ocr_map.items():
-                    s = str(text).strip()
-                    if not s:
-                        continue
-                    if exact_only:
-                        matched = s == kw
-                    else:
-                        matched = len(s) <= 6 and kw in s
-                    if not matched:
-                        continue
-                    results = getattr(mrl, "results", None)
-                    if not results:
-                        max_r = getattr(mrl, "max", None)
-                        results = [max_r] if max_r is not None else []
-                    for res in results:
-                        c = getattr(res, "center", None)
-                        if c is None:
-                            continue
-                        px, py = int(round(c.x * sx)), int(round(c.y * sy))
-                        # 避开左上角常规导航「返回」图标区域，防止误点无关返回键
-                        if px < 260 and py < 150:
-                            continue
-                        label = "返回" if "返回" in s else ("确认" if "确认" in s else "确定")
-                        return label, Point(px, py)
-        return None
+        """从顶号/断线弹窗 OCR 框中安全定位「返回」/「确认」按钮（委托至 nav_flow）。"""
+        return find_kicked_return_button(self, ocr_map)
 
     def _handle_kicked_return_popup(self, obs: FrameObservation) -> OperationRoundResult | None:
-        """安全处理双端顶号 / 断线 / 返回登录提示弹窗（仅限大厅/空闲/异常兜底，局内锚点存在时绝不误触）。"""
-        if obs.phase != "KICKED_RETURN_POPUP":
-            return None
-        if self._has_in_match_anchors(self._last_full_texts):
-            return None
-        found = self._find_kicked_return_button(self._last_ocr_map)
-        if found is None:
-            self._log_sync("检测到顶号/断线提示弹窗，但未定位到安全弹窗按钮，等待画面刷新")
-            return self.round_wait(status="等待顶号/断线弹窗按钮就绪", wait=1.0)
-        btn_label, pt = found
-        clicked = smart_click_point(
-            self.ctx,
-            pt,
-            prefer_bg_virtual=self.config.enable_bg_virtual_click,
-            press_time=0.20,
-            target_label=f"ocr:kicked_return:{btn_label}",
-        )
-        if not clicked:
-            return self.round_wait(status="顶号/断线弹窗按钮点击重试", wait=1.0)
-        self.unknown_streak = 0
-        self.in_match = False
-        self._active_round = 0
-        self.nav_non_world_streak = 0
-        self.nav_esc_steps = 0
-        self.saw_match_popup = False
-        self.match_ready_clicked = False
-        self.match_click_ts = 0.0
-        self._log_sync(f"检测到顶号/断线提示弹窗，已自动点击「{btn_label}」", force=True)
-        return self.round_wait(status=f"已自动点击顶号/断线弹窗「{btn_label}」", wait=1.5)
+        """安全处理双端顶号 / 断线 / 返回登录提示弹窗（委托至 nav_flow）。"""
+        return handle_kicked_return_popup(self, obs, click_fn=smart_click_point)
+
+    def _find_room_error_popup_button(self, ocr_map: dict) -> tuple[str, Point] | None:
+        """在中央弹窗安全区内定位房间异常弹窗「返回/确定/确认」按钮（委托至 nav_flow）。"""
+        return find_room_error_popup_button(self, ocr_map)
+
+    def _handle_room_error_popup(self, obs: FrameObservation) -> OperationRoundResult | None:
+        """安全处理「房间出现问题 / 双端不一致」弹窗（委托至 nav_flow）。"""
+        return handle_room_error_popup(self, obs, click_fn=smart_click_point, logger=log)
 
     def _execute_early_auction(
         self,
@@ -939,12 +850,14 @@ class AuctionAfkApp(ZApplication):
         decision: dict[str, Any] | None,
         phase: str,
     ) -> bool:
-        """判断预测器是否已返回非暂态稳定决策（ready=True 且非 committed=False / provisional / wait / stale / busy）。"""
+        """判断预测器是否已返回非暂态稳定决策（ready=True 且非 committed=False / provisional / wait / stale / busy / cached）。"""
         if not isinstance(decision, dict) or not decision.get("ready"):
             return False
-        if decision.get("committed") is False:
+        if decision.get("committed") is False or (
+            decision.get("contract_version") is not None and decision.get("committed") is not True
+        ):
             return False
-        if decision.get("stale") or self._bridge.last_busy:
+        if is_decision_stale_or_busy(decision) or self._bridge.last_busy or self._bridge.last_cache_reused:
             return False
         is_prov, _ = is_provisional_or_wait_decision(decision, phase)
         return not is_prov
@@ -956,7 +869,13 @@ class AuctionAfkApp(ZApplication):
         countdown_sec: int | None,
         decision: dict[str, Any] | None,
     ) -> bool:
-        """监测交互阶段是否超过 50% 时限仍未拿到稳定决策（3C.1：0s 过期/过渡态严禁触发半场超时）。"""
+        """监测交互阶段是否超过 50% 时限仍未拿到稳定决策。
+
+        v1.1.1 契约硬口径：
+        - 阶段窗口统一为 30 / 20 / 15 秒；
+        - 倒计时未知（None）或 <= 0 时，禁止由墙钟伪造 50% 告警或触发交易降级；
+        - 仅在倒计时有效（> 0）且剩余比例 <= 50% 时触发告警与降级。
+        """
         if phase not in PHASE_DURATION_DEFAULTS:
             return False
         # 倒计时 <= 0 代表已过期或过渡帧：既不初始化计时器，也不触发 50% 超时告警
@@ -993,22 +912,29 @@ class AuctionAfkApp(ZApplication):
         if self.config.strategy != "predictor_smart_play" or not self.config.enable_predictor_bridge:
             return False
 
+        # v1.1.1：倒计时未知（None）时禁止由墙钟伪造 50% 告警或触发交易降级
+        if countdown_sec is None:
+            return False
+
         if not self._phase_stable_decision_received:
             limit_sec = PHASE_DURATION_DEFAULTS[phase]
             elapsed_sec = max(0.0, now - self._phase_started_ts)
+            remaining_ratio = float(countdown_sec) / float(limit_sec)
             elapsed_over_half = elapsed_sec > (0.5 * limit_sec)
-            cd_under_half = (
+            cd_under_half_init = (
                 self._phase_initial_countdown is not None
                 and self._phase_initial_countdown > 0
-                and countdown_sec is not None
-                and countdown_sec > 0
                 and float(countdown_sec) <= (0.5 * float(self._phase_initial_countdown))
             )
-            if elapsed_over_half or cd_under_half:
+            cd_crossed_half_window = (
+                self._phase_initial_countdown is not None
+                and float(self._phase_initial_countdown) > (0.5 * float(limit_sec))
+                and remaining_ratio <= 0.5
+            )
+            if elapsed_over_half or cd_under_half_init or cd_crossed_half_window:
                 r_disp = eff_round if eff_round > 0 else "?"
-                cd_disp = countdown_sec if countdown_sec is not None else "?"
                 msg = (
-                    f"[拍卖挂机][超时告警] 第{r_disp}轮 {phase} 已过半（剩 {cd_disp}s）"
+                    f"[拍卖挂机][超时告警] 第{r_disp}轮 {phase} 已过半（剩 {countdown_sec}s）"
                     "仍未拿到预测器稳定决策，已切换本地兜底策略"
                 )
                 first_trigger = not self._phase_timeout_triggered
@@ -1017,6 +943,10 @@ class AuctionAfkApp(ZApplication):
                     "active": True,
                     "phase": phase,
                     "round_num": eff_round,
+                    "remaining_sec": float(countdown_sec),
+                    "window_sec": float(limit_sec),
+                    "remaining_ratio": round(remaining_ratio, 4),
+                    "threshold_ratio": 0.5,
                     "elapsed_sec": round(elapsed_sec, 2),
                     "message": msg,
                 }
@@ -1059,33 +989,98 @@ class AuctionAfkApp(ZApplication):
         return None
 
     def _build_bid_intent(self, obs: FrameObservation, inst: ActionInstruction) -> BidIntent:
-        """3A 构造不可变出价意图 BidIntent，绑定会话、局序号、最高价、计划价与全部安全上限。"""
+        """3A + v1.1.1 统一 AFK 执行门禁构造不可变出价意图 BidIntent：解除 recommended_cap 截断并禁止 W=0/None 复活。"""
         now = time.monotonic()
         current_highest = obs.final_bid.highest_bid if obs.final_bid is not None else 0
         intended_bid = compute_next_legal_bid(current_highest, self.config.effective_arena)
-        dec = obs.predictor_decision if isinstance(obs.predictor_decision, dict) else {}
+        has_dec = isinstance(obs.predictor_decision, dict)
+        dec = obs.predictor_decision if has_dec else {}
         fb = dec.get("final_bid") if isinstance(dec.get("final_bid"), dict) else {}
 
-        walk_away = 0
-        raw_eff_walk = fb.get("effective_walk_away_bid")
-        raw_walk = fb.get("walk_away_bid")
-        if raw_eff_walk is not None:
-            walk_away = max(0, int(raw_eff_walk))
-        elif raw_walk is not None:
-            walk_away = max(0, int(raw_walk))
-
-        rec_cap = max(0, int(fb["recommended_cap"])) if fb.get("recommended_cap") is not None else 0
+        raw_target = fb.get("target_bid")
+        has_target = raw_target is not None and not isinstance(raw_target, bool)
+        target_bid = max(0, int(raw_target)) if has_target else max(0, int(inst.target_bid or 0))
+        fb_action = str(fb.get("action") or "").strip().lower()
+        raw_rec_cap = fb.get("recommended_cap")
+        rec_cap = (
+            max(0, int(raw_rec_cap))
+            if (raw_rec_cap is not None and not isinstance(raw_rec_cap, bool))
+            else 0
+        )
         hard_cap = max(0, int(getattr(self.config, "max_final_bid_cap", 0) or 0))
 
-        # 计算严格最小执行上限 C_exec（任何显式 0 必须保留为 0）
-        caps: list[int] = [max(0, int(inst.dynamic_bid_cap))]
-        if raw_eff_walk is not None or raw_walk is not None:
-            caps.append(walk_away)
-        if fb.get("recommended_cap") is not None:
-            caps.append(rec_cap)
-        if hard_cap > 0:
-            caps.append(hard_cap)
-        max_allowed = min(caps) if caps else 0
+        walk_away = 0
+        gate_blocked = False
+        has_contract_ver = bool(has_dec and dec.get("contract_version") is not None)
+        is_legacy = bool(has_dec and isinstance(dec.get("final_bid"), dict) and is_legacy_final_bid_protocol(dec, fb))
+
+        if self.config.strategy == "predictor_smart_play" and has_dec:
+            is_prov_fb, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
+            same_scope_fb, _ = is_decision_same_match_round_phase(
+                dec,
+                expected_phase="FINAL_BID",
+                expected_round=obs.round_num,
+                expected_match_epoch=self._bridge.last_match_epoch,
+                expected_session_id=self._plugin_session_id,
+                expected_match_seq=self._match_seq,
+            )
+            blocked_trade, _ = is_decision_trade_blocked(dec)
+            if (
+                not dec.get("ready")
+                or dec.get("committed") is False
+                or (has_contract_ver and dec.get("committed") is not True)
+                or (has_contract_ver and dec.get("trade_allowed") is not True)
+                or is_decision_stale_or_busy(dec)
+                or is_prov_fb
+                or not same_scope_fb
+                or blocked_trade
+                or not isinstance(dec.get("final_bid"), dict)
+            ):
+                gate_blocked = True
+            else:
+                w_status, w_ceiling, _ = _resolve_walk_away_ceiling(dec, fb)
+                if w_status == "positive" and w_ceiling is not None and w_ceiling > 0:
+                    walk_away = w_ceiling
+                elif w_status == "legacy":
+                    if rec_cap <= 0:
+                        gate_blocked = True
+                else:
+                    # explicit_zero 或 missing（None）严禁复活出价
+                    gate_blocked = True
+                if not is_legacy and fb_action != "bid":
+                    gate_blocked = True
+                if has_contract_ver and not has_target:
+                    gate_blocked = True
+
+        if gate_blocked:
+            max_allowed = 0
+        else:
+            # Codex §3.3 + v1.1.1：严禁再用展示字段 recommended_cap 截断 walk_away_bid；
+            # 仅在明确识别的历史旧协议（无 contract_version/action/W/target）时兼容使用 recommended_cap
+            caps: list[int] = [max(0, int(inst.dynamic_bid_cap))]
+            if walk_away > 0:
+                caps.append(walk_away)
+            elif is_legacy and raw_rec_cap is not None:
+                caps.append(rec_cap)
+            if hard_cap > 0:
+                caps.append(hard_cap)
+            max_allowed = min(caps) if caps else 0
+
+            if has_target:
+                if (
+                    fb_action != "bid"
+                    or target_bid <= 0
+                    or target_bid > max_allowed
+                    or intended_bid > target_bid
+                    or not is_legal_bid_on_grid(
+                        target_bid,
+                        self.config.effective_arena,
+                        current_highest_bid=current_highest,
+                    )
+                ):
+                    max_allowed = 0
+                else:
+                    max_allowed = min(max_allowed, target_bid)
 
         dec_id = str(dec.get("decision_id") or dec.get("decision_revision") or "")
         rem_slots = obs.final_bid.bid_chances_left if obs.final_bid is not None else None
@@ -1104,6 +1099,8 @@ class AuctionAfkApp(ZApplication):
             recommended_button=inst.recommended_button or "min_bid",
             remaining_slots=rem_slots,
             arena_key=self.config.effective_arena,
+            target_bid=target_bid,
+            strict_target_auth=has_target or has_contract_ver,
         )
 
     def _recheck_final_bid_before_click(
@@ -1113,7 +1110,7 @@ class AuctionAfkApp(ZApplication):
         intent: BidIntent | None = None,
         verify_draft: bool = False,
     ) -> tuple[bool, str]:
-        """3A 失败关闭（Fail-Closed）点击前定向 ROI 复核与草稿回读校验。"""
+        """3A + Codex §3.3 失败关闭（Fail-Closed）点击前定向 ROI 复核与草稿回读校验。"""
         screenshot_fresh = True
         shot_fn = getattr(self, "screenshot", None)
         if callable(shot_fn):
@@ -1156,9 +1153,21 @@ class AuctionAfkApp(ZApplication):
         if rem_slots is not None and rem_slots <= 0:
             return False, "剩余出价次数为 0，中止出价点击"
 
+        if intent is not None and intent.strict_target_auth:
+            if (
+                intent.target_bid <= 0
+                or intent.intended_bid > intent.target_bid
+                or intent.target_bid > intent.max_allowed_bid
+            ):
+                return False, "单一执行授权目标价校验未通过，中止出价点击"
+
         if verify_draft and intent is not None:
             draft_bid = self._read_my_pending_bid_draft()
             observed_highest = self._read_final_top1_highest_bid()
+            if observed_highest is not None and observed_highest != intent.current_highest_bid:
+                # 当前价已变化：清空缓存强制下一帧重查预测器，绝不自行追至放弃线
+                self._bridge.last_decision = None
+                self._bridge.last_decision_ts = 0.0
             return verify_draft_bid_against_intent(
                 intent,
                 draft_bid=draft_bid,
@@ -1178,9 +1187,11 @@ class AuctionAfkApp(ZApplication):
                 return False, "出价意图已过期，中止出价点击"
             observed_highest = self._read_final_top1_highest_bid()
             if observed_highest is not None and observed_highest != intent.current_highest_bid:
+                self._bridge.last_decision = None
+                self._bridge.last_decision_ts = 0.0
                 return (
                     False,
-                    f"复核期间最高价已变化({intent.current_highest_bid:,} -> {observed_highest:,})，中止出价并重新评估",
+                    f"复核期间最高价已变化({intent.current_highest_bid:,} -> {observed_highest:,})，中止出价并重查预测器",
                 )
         return True, ""
 
@@ -1194,31 +1205,12 @@ class AuctionAfkApp(ZApplication):
         *,
         target_match_seq: int | None = None,
     ) -> bool:
-        """严格校验预测器结算信息归属目标局（3C：严禁接受 seq == 0 或跨 session/跨局记录）。"""
-        expected_seq = self._match_seq if target_match_seq is None else int(target_match_seq)
-        if not isinstance(st_info, dict) or expected_seq <= 0:
-            return False
-        raw_seq = st_info.get("plugin_match_seq")
-        if raw_seq is None:
-            return False
-        try:
-            seq_val = int(raw_seq)
-        except (TypeError, ValueError):
-            return False
-        if seq_val <= 0 or seq_val != expected_seq:
-            return False
-        remote_sid = str(st_info.get("plugin_session_id") or "").strip()
-        return not (remote_sid and remote_sid != self._plugin_session_id)
+        """严格校验预测器结算信息归属目标局（委托至 settlement_accounting）。"""
+        return settlement_info_matches_current_match(self, st_info, target_match_seq=target_match_seq)
 
     def _is_predictor_settlement_locked(self) -> bool:
-        """判断本地预测器是否已严格验证当前局结算（3C：拒绝 seq==0 与 hold_ms==0 快捷放行）。"""
-        if not self.config.enable_predictor_bridge or not self._bridge.is_online:
-            return False
-        st_info = self._bridge.last_settlement_info
-        if not self._settlement_info_matches_current_match(st_info):
-            return False
-        assert isinstance(st_info, dict)
-        return str(st_info.get("verify_state") or "") == "verified" or bool(st_info.get("reconciled_exact"))
+        """判断本地预测器是否已严格验证当前局结算（委托至 settlement_accounting）。"""
+        return is_predictor_settlement_locked(self)
 
     def _resolve_authoritative_settlement_fields(
         self,
@@ -1226,280 +1218,36 @@ class AuctionAfkApp(ZApplication):
         *,
         target_match_seq: int | None = None,
     ) -> dict[str, Any]:
-        """结合当前局严格绑定的预测器结算记录与 /api/telemetry/summary，回填权威真值/花费/胜负/盈亏。
-
-        铁律：
-        - 仅采信严格匹配 (plugin_session_id, plugin_match_seq == target_match_seq > 0) 的预测器记录；
-        - 绝不用 0 或不合理的极小值（富豪场 <100,000 / 新贵场 <50,000）覆盖已有的有效 actual_value；
-        - 绝不用 0 覆盖已有的有效 winner_cost。
-        """
-        arena = self.config.effective_arena
-        out_actual = int(st.actual_value)
-        out_cost = int(st.winner_cost)
-        out_won = bool(st.won)
-        out_dividend = bool(st.dividend_triggered)
-        out_delta = int(st.net_delta)
-
-        if not (self.config.enable_predictor_bridge and self._bridge.is_online):
-            return {
-                "actual_value": out_actual,
-                "winner_cost": out_cost,
-                "won": out_won,
-                "dividend_triggered": out_dividend,
-                "net_delta": out_delta,
-                "predictor_matched": False,
-            }
-
-        predictor_matched = False
-        pred_actual: int | None = None
-        pred_cost: int | None = None
-        pred_won: bool | None = None
-        pred_dividend: bool | None = None
-        pred_profit: int | None = None
-
-        def _extract_int(src: dict[str, Any], keys: tuple[str, ...]) -> int | None:
-            for k in keys:
-                v = src.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    return round(v)
-            return None
-
-        def _ingest_source(src: dict[str, Any], *, summary_top: dict[str, Any] | None = None) -> None:
-            nonlocal predictor_matched, pred_actual, pred_cost, pred_won, pred_dividend, pred_profit
-            predictor_matched = True
-            cand_actual = _extract_int(src, ("settled_total", "actual_total", "actual_value"))
-            if cand_actual is not None and is_plausible_settlement_value(cand_actual, arena):
-                pred_actual = cand_actual
-            cand_cost = _extract_int(src, ("winner_cost", "winner_bid"))
-            if cand_cost is not None and cand_cost > 0:
-                pred_cost = cand_cost
-            if isinstance(src.get("my_won"), bool):
-                pred_won = bool(src["my_won"])
-            elif isinstance(src.get("is_winner"), bool):
-                pred_won = bool(src["is_winner"])
-            for dk in ("dividend_triggered", "dividend"):
-                if isinstance(src.get(dk), bool):
-                    pred_dividend = bool(src[dk])
-                    break
-            cand_profit: int | None = None
-            if summary_top is not None:
-                cand_profit = _extract_int(summary_top, ("last_my_profit",))
-            if cand_profit is None:
-                cand_profit = _extract_int(src, ("my_net_profit", "my_profit"))
-            if cand_profit is None and summary_top is not None:
-                cand_profit = _extract_int(summary_top, ("my_profit",))
-            if cand_profit is not None:
-                pred_profit = cand_profit
-
-        st_info = self._bridge.last_settlement_info
-        if self._settlement_info_matches_current_match(st_info, target_match_seq=target_match_seq):
-            assert isinstance(st_info, dict)
-            _ingest_source(st_info)
-
-        # 若 last_settlement_info 尚未覆盖关键字段（如 settled_total / winner_cost / my_net_profit），补查 telemetry/summary
-        if pred_actual is None or pred_cost is None or pred_profit is None:
-            summary = self._bridge.fetch_telemetry_summary(timeout_sec=0.5)
-            if isinstance(summary, dict):
-                candidates: list[dict[str, Any]] = []
-                for sub_key in ("last_match", "last_match_summary"):
-                    sub = summary.get(sub_key)
-                    if isinstance(sub, dict):
-                        candidates.append(sub)
-                if not candidates:
-                    candidates.append(summary)
-                for cand_src in candidates:
-                    if self._settlement_info_matches_current_match(
-                        cand_src,
-                        target_match_seq=target_match_seq,
-                    ):
-                        _ingest_source(cand_src, summary_top=summary)
-                        break
-
-        # 严禁用 0 或极小噪声值覆盖已有合理实值
-        if pred_actual is not None and is_plausible_settlement_value(pred_actual, arena):
-            out_actual = pred_actual
-        if pred_cost is not None and pred_cost > 0:
-            out_cost = pred_cost
-        if pred_won is not None:
-            out_won = pred_won
-        if pred_profit is not None:
-            out_delta = pred_profit
-        exact_div = compute_exact_dividend(out_actual, out_cost)
-        out_dividend = bool(
-            (not out_won)
-            and (
-                bool(pred_dividend)
-                or out_dividend
-                or exact_div > 0
-            )
-        )
-        return {
-            "actual_value": out_actual,
-            "winner_cost": out_cost,
-            "won": out_won,
-            "dividend_triggered": out_dividend,
-            "net_delta": out_delta,
-            "predictor_matched": predictor_matched,
-        }
+        """结合当前局严格绑定的预测器结算记录回填权威字段（委托至 settlement_accounting）。"""
+        return resolve_authoritative_settlement_fields(self, st, target_match_seq=target_match_seq)
 
     def _resolve_authoritative_settlement_profit(self, st: SettlementSnapshot) -> int:
-        """结合当前局严格绑定的预测器权威 my_profit 校验单局盈亏（拒绝无身份/错位 summary）。"""
+        """结合当前局严格绑定的预测器权威 my_profit 校验单局盈亏。"""
         return int(self._resolve_authoritative_settlement_fields(st)["net_delta"])
 
     def _sync_session_stats_from_ledger(self) -> None:
-        """按幂等对局账本确定性重算全部会期统计，杜绝重复计数或漂移。"""
-        entries = list(self._match_ledger.values())
-        self.completed_matches = len(entries)
-        self.session_won_matches = sum(1 for e in entries if e["won"])
-        self.session_dividend_matches = sum(1 for e in entries if e["dividend_triggered"])
-        self._session_match_deltas = [int(e["net_delta"]) for e in entries]
-        if self._session_match_deltas:
-            self.session_net_delta = sum(self._session_match_deltas)
-            self.session_best_delta = max(self._session_match_deltas)
-            self.session_worst_delta = min(self._session_match_deltas)
-            self._session_delta_recorded = True
-        else:
-            self.session_net_delta = 0
-            self.session_best_delta = 0
-            self.session_worst_delta = 0
-            self._session_delta_recorded = False
+        """按幂等对局账本确定性重算全部会期统计（委托至 settlement_accounting）。"""
+        sync_session_stats_from_ledger(self)
 
     def _finalize_and_flush_match_entry(self, entry: dict[str, Any], *, allow_interval_notify: bool = True) -> None:
-        """两阶段记账 Phase 2：对指定 match_id 幂等写入 stats_writer 并发送至多一次周期通知。"""
-        if self.stats_writer is not None and not entry.get("stats_written"):
-            self.stats_writer(
-                str(entry["strategy"]),
-                str(entry["arena"]),
-                bool(entry["won"]),
-                bool(entry["dividend_triggered"]),
-                int(entry["net_delta"]),
-            )
-            entry["stats_written"] = True
-        if allow_interval_notify and not entry.get("notified"):
-            if self._check_target_reached():
-                # 达到目标局数时禁止发送 interval 通知，交由 finish_all 发送唯一一份完整终局战报
-                return
-            entry["notified"] = True
-            interval = int(getattr(self.config, "profit_notify_interval", 5))
-            if interval > 0 and self.completed_matches > 0 and self.completed_matches % interval == 0:
-                st_final = SettlementSnapshot(
-                    won=bool(entry["won"]),
-                    dividend_triggered=bool(entry["dividend_triggered"]),
-                    actual_value=int(entry["actual_value"]),
-                    winner_cost=int(entry["winner_cost"]),
-                    net_delta=int(entry["net_delta"]),
-                )
-                self._push_profit_notify(trigger="interval", last_settlement=st_final)
+        """两阶段记账 Phase 2（委托至 settlement_accounting）。"""
+        finalize_and_flush_match_entry(self, entry, allow_interval_notify=allow_interval_notify)
 
     def _latest_ledger_settlement_snapshot(self) -> SettlementSnapshot | None:
-        """从幂等对局账本提取最后一局的已对账快照，供 finish_all 战报附带本局实值与盈亏。"""
-        if not self._match_ledger:
-            return None
-        entry = list(self._match_ledger.values())[-1]
-        return SettlementSnapshot(
-            won=bool(entry["won"]),
-            dividend_triggered=bool(entry["dividend_triggered"]),
-            actual_value=int(entry["actual_value"]),
-            winner_cost=int(entry["winner_cost"]),
-            net_delta=int(entry["net_delta"]),
-        )
+        """提取最后一局已对账快照（委托至 settlement_accounting）。"""
+        return latest_ledger_settlement_snapshot(self)
 
     def _backfill_ledger_entry_from_predictor(self, entry: dict[str, Any]) -> None:
-        """在不破坏权威余额差 net_delta 的前提下，回填预测器归档完成的 settled_total / winner_cost / won。"""
-        if not (self.config.enable_predictor_bridge and self._bridge.is_online):
-            return
-        cur_st = SettlementSnapshot(
-            won=bool(entry["won"]),
-            dividend_triggered=bool(entry["dividend_triggered"]),
-            actual_value=int(entry["actual_value"]),
-            winner_cost=int(entry["winner_cost"]),
-            net_delta=int(entry["net_delta"]),
-        )
-        auth = self._resolve_authoritative_settlement_fields(
-            cur_st,
-            target_match_seq=int(entry.get("plugin_match_seq") or 0),
-        )
-        if not auth.get("predictor_matched"):
-            return
-        arena = self.config.effective_arena
-        cand_actual = int(auth["actual_value"])
-        if is_plausible_settlement_value(cand_actual, arena):
-            entry["actual_value"] = cand_actual
-        cand_cost = int(auth["winner_cost"])
-        if cand_cost > 0:
-            entry["winner_cost"] = cand_cost
-        entry["won"] = bool(auth["won"])
-        exact_div = compute_exact_dividend(int(entry["actual_value"]), int(entry["winner_cost"]))
-        if not entry["won"] and (bool(auth["dividend_triggered"]) or exact_div > 0):
-            entry["dividend_triggered"] = True
+        """回填预测器归档字段（委托至 settlement_accounting）。"""
+        backfill_ledger_entry_from_predictor(self, entry)
 
     def _flush_pending_match_entries(self, *, allow_interval_notify: bool = False) -> None:
-        """退出任务或跨局前将未落盘的待对账局幂等刷入 stats_writer，避免数据丢失。"""
-        for entry in self._match_ledger.values():
-            if not entry.get("stats_written"):
-                self._finalize_and_flush_match_entry(entry, allow_interval_notify=allow_interval_notify)
+        """刷入未落盘对局账本（委托至 settlement_accounting）。"""
+        flush_pending_match_entries(self, allow_interval_notify=allow_interval_notify)
 
     def _reconcile_lobby_balance_pnl(self, lobby_balance_after: int) -> None:
-        """两阶段记账 Phase 2：回到大厅读到稳定余额后，以真实余额差 (after - before) 校准上一局 PnL 与分红，再幂等落盘统计与通知。"""
-        if lobby_balance_after <= 0:
-            return
-        pending_id = self._pending_reconcile_match_id
-        entry = self._match_ledger.get(pending_id) if pending_id else None
-        if (
-            entry is not None
-            and not entry.get("reconciled")
-            and self._match_lobby_balance_before is not None
-            and self._match_lobby_balance_before > 0
-        ):
-            real_delta = int(lobby_balance_after) - int(self._match_lobby_balance_before)
-            old_delta = int(entry["net_delta"])
-            # 回大厅时再次查询预测器归档结果，回填 settled_total / winner_cost / won（若预测器刚完成归档）
-            self._backfill_ledger_entry_from_predictor(entry)
-            # 始终以大厅前后真实余额差作为权威 net_delta，确保累计净盈亏与持有硬币净变动严格一致
-            entry["net_delta"] = real_delta
-            # 3C.5 大厅余额差与精确分红兜底判定：未获拍且净余额增加或 W > V 必然命中分红
-            exact_div = compute_exact_dividend(int(entry["actual_value"]), int(entry["winner_cost"]))
-            if not entry["won"] and not entry["dividend_triggered"] and (real_delta > 0 or exact_div > 0):
-                entry["dividend_triggered"] = True
-            entry["reconciled"] = True
-            self._sync_session_stats_from_ledger()
-            if real_delta != old_delta:
-                log.info(
-                    f"[拍卖挂机][战报校准] 大厅真实余额差校准本局盈亏({pending_id}): {old_delta:+,} -> {real_delta:+,} "
-                    f"({self._match_lobby_balance_before:,} -> {lobby_balance_after:,})"
-                )
-            self._finalize_and_flush_match_entry(entry, allow_interval_notify=True)
-            self._pending_reconcile_match_id = None
-            self._pending_lobby_pnl_index = None
-            self._pending_lobby_pnl_delta = None
-        elif (
-            self._pending_lobby_pnl_index is not None
-            and self._match_lobby_balance_before is not None
-            and self._match_lobby_balance_before > 0
-        ):
-            real_delta = int(lobby_balance_after) - int(self._match_lobby_balance_before)
-            idx = self._pending_lobby_pnl_index
-            old_delta = (
-                self._session_match_deltas[idx]
-                if 0 <= idx < len(self._session_match_deltas)
-                else int(self._pending_lobby_pnl_delta or 0)
-            )
-            if 0 <= idx < len(self._session_match_deltas):
-                self._session_match_deltas[idx] = real_delta
-            else:
-                self._session_match_deltas.append(real_delta)
-            self.session_net_delta = sum(self._session_match_deltas)
-            self.session_best_delta = max(self._session_match_deltas)
-            self.session_worst_delta = min(self._session_match_deltas)
-            self._session_delta_recorded = True
-            if real_delta != old_delta:
-                log.info(
-                    f"[拍卖挂机][战报校准] 大厅真实余额差校准本局盈亏: {old_delta:+,} -> {real_delta:+,} "
-                    f"({self._match_lobby_balance_before:,} -> {lobby_balance_after:,})"
-                )
-            self._pending_lobby_pnl_index = None
-            self._pending_lobby_pnl_delta = None
-        self._match_lobby_balance_before = int(lobby_balance_after)
+        """大厅真实余额差校准上一局 PnL 与分红（委托至 settlement_accounting）。"""
+        reconcile_lobby_balance_pnl(self, lobby_balance_after, logger=log)
 
     def _compute_kafka_status(
         self,
@@ -1673,14 +1421,14 @@ class AuctionAfkApp(ZApplication):
             "kafka_has_bid": final_snap.kafka_has_bid if final_snap else self.match_kafka_ever_bid,
             "kafka_last_bid": self.match_kafka_last_bid if self.match_kafka_ever_bid else 0,
             "seat_agents": self._build_bridge_seat_agents(),
-            "agent_id": self._effective_agent_id(),
+            "agent_id": self._confirmed_agent_id(),
             "skill_triggered": skill_triggered,
             "shop_clues": [c.to_bridge_dict() for c in shop_clues],
             "awarded_private_clues": list(awarded_private_clues),
             "shop_quota_used": shop_quota_used,
             "shop_quota_max": shop_quota_max,
             "bought_clue_this_round": bought_clue if phase == "CLUE_BUY" else None,
-            "risk_profile": self.config.predictor_risk_profile,
+            "risk_profile": normalize_risk_profile(self.config.predictor_risk_profile),
             "max_clue_buy_cost": self.config.max_clue_buy_cost,
             "max_clue_auction_cost": self.config.max_clue_auction_cost,
             "max_match_clue_spend": max_match_clue_spend if max_match_clue_spend > 0 else None,
@@ -1728,7 +1476,13 @@ class AuctionAfkApp(ZApplication):
                         f"抢拍={ca.get('action')}#{ca.get('slot', 0)}{ea_str} "
                         f"终局={fb.get('action', 'bid')}/{int(fb.get('recommended_cap') or 0):,}{walk_str}{slots_str}"
                     )
+                elif self._bridge.requires_activation:
+                    self._emit_bridge_diagnostic("activation_required")
+                elif self._bridge.version_incompatible:
+                    self._emit_bridge_diagnostic("version_incompatible")
                 elif self._bridge.last_busy or self._bridge.last_status in ("busy", "timeout"):
+                    if self._bridge.last_status == "timeout":
+                        self._emit_bridge_diagnostic("timeout")
                     log.info(
                         f"[拍卖挂机][预测器] 预测器计算繁忙，复用缓存/等待 "
                         f"(RTT={self._bridge.last_rtt_ms:.0f}ms, status={self._bridge.last_status})"
@@ -1739,9 +1493,7 @@ class AuctionAfkApp(ZApplication):
                         f"(RTT={self._bridge.last_rtt_ms:.0f}ms)，等待下一帧"
                     )
                 else:
-                    log.warning(
-                        f"[拍卖挂机][预测器] 决策未就绪/离线 (RTT={self._bridge.last_rtt_ms:.0f}ms)，将使用保底策略"
-                    )
+                    self._emit_bridge_diagnostic("not_started")
             else:
                 push_frame = self.last_screenshot if phase in ("CLUE_WAIT", "EARLY_BID_CLUES") else None
                 self._bridge.push_async(
@@ -1750,6 +1502,7 @@ class AuctionAfkApp(ZApplication):
                     force=(phase == "EARLY_BID_CLUES"),
                 )
 
+        self._consume_predictor_timeout_alert(phase, round_num)
         self._update_phase_timeout_tracker(phase, round_num, countdown_sec, predictor_decision)
         now_alert_active = bool((self._active_bridge_timeout_alert or {}).get("active"))
         if self.config.enable_predictor_bridge and now_alert_active and not prev_alert_active:
@@ -1859,7 +1612,7 @@ class AuctionAfkApp(ZApplication):
             bought_clue=False,
             shop_quota_used=None,
             shop_quota_max=None,
-            skill_triggered=(self._effective_agent_id() == "yeshunguang"),
+            skill_triggered=(self._confirmed_agent_id() == "yeshunguang"),
             request_decision=request_decision,
             t_obs0=t_obs0,
         )
@@ -1904,7 +1657,15 @@ class AuctionAfkApp(ZApplication):
                     self.session_start_coins = coins
                 self.session_latest_coins = coins
                 self._reconcile_lobby_balance_pnl(coins)
-            equipped = detect_lobby_equipped_agent(full_texts)
+            img = self.last_screenshot
+            img_h, img_w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+            equipped = detect_lobby_equipped_agent_from_ocr_map(
+                ocr_map,
+                img_w=img_w,
+                img_h=img_h,
+            )
+            self.observed_equipped_agent = equipped
+            self.observed_agent_confirmed = bool(equipped)
             diag_parts = []
             if coins is not None:
                 diag_parts.append(f"余额={coins:,}")
@@ -1918,7 +1679,8 @@ class AuctionAfkApp(ZApplication):
                         "phase": "LOBBY",
                         "round_num": 0,
                         "arena": self.config.effective_arena,
-                        "agent_id": equipped or self._effective_agent_id(),
+                        "agent_id": self._confirmed_agent_id(),
+                        "risk_profile": normalize_risk_profile(self.config.predictor_risk_profile),
                         "plugin_session_id": self._plugin_session_id,
                         "plugin_match_seq": self._match_seq,
                         "lobby_balance": coins,
@@ -1998,6 +1760,7 @@ class AuctionAfkApp(ZApplication):
         if phase in ("CLUE_BUY", "CLUE_AUCTION", "EARLY_BID_CLUES", "CLUE_WAIT", "CLUE_CONFIRM_MODAL", "FINAL_BID"):
             self._match_dirty = True
             self.in_match = True
+            self.room_error_retry_count = 0
             if round_num > 0:
                 self._active_round = max(self._active_round, round_num)
             self._decision_gate.on_phase_or_round_change(phase, round_num)
@@ -2048,12 +1811,23 @@ class AuctionAfkApp(ZApplication):
                     f"[拍卖挂机][感知] 检测到玩家触发提前抢拍（第{round_num or '?'}回合），"
                     "本回合结束后将跳过剩余回合直接进入终局出价"
                 )
-            skill_triggered = ("品类揭示" in joined_full) or (
-                self._effective_agent_id() == "yeshunguang" and round_num >= 1
-            )
-
             img = self.last_screenshot
             img_h, img_w = (img.shape[:2] if img is not None and img.size > 0 else (REF_H, REF_W))
+            p1_badge_agent = detect_in_match_p1_skill_badge(
+                ocr_map,
+                img_w=img_w,
+                img_h=img_h,
+            )
+            if p1_badge_agent:
+                self.observed_equipped_agent = p1_badge_agent
+                self.observed_agent_confirmed = True
+            confirmed_agent = self._confirmed_agent_id()
+            has_miyabi_conflict = any(k in joined_full for k in ("逐级揭示", "星见雅"))
+            skill_triggered = bool(
+                confirmed_agent == "yeshunguang"
+                and not has_miyabi_conflict
+                and (p1_badge_agent == "yeshunguang" or round_num >= 1)
+            )
 
             shop_clues = ()
             awarded_private_clues: tuple[str, ...] = ()
@@ -2208,10 +1982,14 @@ class AuctionAfkApp(ZApplication):
                     start_if_offline=self.config.enable_auto_start_predictor,
                     auto_monitor=True,
                     auto_hud=True,
+                    require_v110_contract=(self.config.strategy == "predictor_smart_play"),
                 )
                 health = boot.get("health")
                 if boot.get("online") and self._bridge.requires_activation:
                     bridge_str = "在线·尚未激活"
+                elif boot.get("version_incompatible") or self._bridge.version_incompatible:
+                    bridge_str = f"版本不兼容({self._bridge.incompatible_reason or '请升级预测器'})"
+                    self._emit_bridge_diagnostic("version_incompatible")
                 elif boot.get("online"):
                     sp_cnt = (health or {}).get("sprites_loaded", 0)
                     auto_s = "·自动拉起" if boot.get("auto_started") else ""
@@ -2219,16 +1997,24 @@ class AuctionAfkApp(ZApplication):
                     hud_s = "悬浮窗开" if boot.get("hud_running") else "悬浮窗关"
                     bridge_str = f"在线{auto_s}(图鉴{sp_cnt}|{mon_s}|{hud_s})"
                 else:
-                    bridge_str = f"离线({boot.get('detail') or '自动降级保底'})"
+                    bridge_str = f"未启动/离线({boot.get('detail') or '自动降级保底'})"
+                    self._emit_bridge_diagnostic(boot.get("error_category") or "not_started")
             else:
                 bridge_str = "已关闭联动"
             od_bg = bool(getattr(self.ctx.controller, "background_mode", False))
             self._log_sync(
                 f"启动 | 策略={self.config.strategy} | 场次={arena_cn} | 代理人={agent_cn} | "
-                f"预测器={bridge_str} | 风险={self.config.predictor_risk_profile} | "
+                f"预测器={bridge_str} | 风险={normalize_risk_profile(self.config.predictor_risk_profile)} | "
                 f"OD后台={od_bg} 虚拟后台={self.config.enable_bg_virtual_click} | 目标={target_str}",
                 force=True,
             )
+
+        if self.config.enable_predictor_bridge and self._bridge.version_incompatible:
+            _, incompat_msg = self._bridge.get_diagnostic_guidance("version_incompatible")
+            self._emit_bridge_diagnostic("version_incompatible")
+            if self.config.strategy == "predictor_smart_play":
+                self._log_sync(f"[预测器] {incompat_msg}", force=True)
+                return self.round_fail(status=incompat_msg)
 
         if self.config.enable_predictor_bridge and self._bridge.requires_activation:
             if self.config.strategy == "predictor_smart_play":
@@ -2251,6 +2037,9 @@ class AuctionAfkApp(ZApplication):
         overlay_res = self._handle_in_match_overlay(obs)
         if overlay_res is not None:
             return overlay_res
+        room_err_res = self._handle_room_error_popup(obs)
+        if room_err_res is not None:
+            return room_err_res
         kicked_res = self._handle_kicked_return_popup(obs)
         if kicked_res is not None:
             return kicked_res
@@ -2335,167 +2124,13 @@ class AuctionAfkApp(ZApplication):
     @node_from(from_name="检测当前画面", status="去进入大厅")
     @operation_node(name="进入拍卖大厅", node_max_retry_times=40)
     def enter_auction_lobby(self) -> OperationRoundResult:
-        obs = self._observe_frame()
-        kicked_res = self._handle_kicked_return_popup(obs)
-        if kicked_res is not None:
-            return kicked_res
-        if obs.phase == "LOBBY":
-            self.nav_non_world_streak = 0
-            self._log_sync("已进入拍卖大亨大厅", force=True)
-            return self.round_success(status="已到达大厅", wait=0.6)
-        if obs.phase in (
-            "MATCH_POPUP",
-            "CHAR_SELECT",
-            "CLUE_BUY",
-            "CLUE_AUCTION",
-            "EARLY_BID_CLUES",
-            "CLUE_WAIT",
-            "TRANSITION",
-            "IN_MATCH_CONFIRM_POPUP",
-            "PLAYER_DETAIL_POPUP",
-            "EARLY_RUSH_BANNER",
-            "EARLY_RUSH_CONFIRM_MODAL",
-            "FINAL_BID",
-            "SETTLEMENT",
-            "REWARD_SELECT",
-            "REWARD_CONFIRM_MODAL",
-            "COIN_REWARD_POPUP",
-        ):
-            self.nav_non_world_streak = 0
-            self.nav_esc_steps = 0
-            return self.round_success(status="回到检测")
-
-        joined = " ".join(str(k) for k in self._last_ocr_map)
-
-        if obs.phase == "MAZE_HUB":
-            self.nav_non_world_streak = 0
-            self._click_ocr_or_area(
-                ("拍卖大亨",),
-                fallback_area="迷宫诡域-拍卖大亨入口",
-                reuse_ocr_map=self._last_ocr_map,
-                rect_1080=(1260, 600, 1890, 830),
-            )
-            self._log_sync("迷宫诡域主界面：点击「拍卖大亨」入口", force=True)
-            return self.round_wait(status="正在进入拍卖大亨大厅", wait=1.5)
-
-        if obs.phase == "LIDU_CITY_FUND" or (
-            "丽都城募" in joined and obs.phase != "QUICK_MANUAL"
-        ):
-            self.nav_non_world_streak = 0
-            self._lidu_misclick_count += 1
-            log.warning(
-                f"[拍卖挂机][导航] 检测到误入「丽都城募」（第 {self._lidu_misclick_count} 次），"
-                "立即按 ESC 退出并改用 F2 重试打开快捷手册"
-            )
-            smart_tap_key(
-                self.ctx,
-                "esc",
-                prefer_bg_virtual=self.config.enable_bg_virtual_click,
-            )
-            return self.round_wait(status="退出丽都城募重试快捷手册", wait=1.0)
-
-        if obs.phase == "QUICK_MANUAL":
-            self.nav_non_world_streak = 0
-            self._lidu_misclick_count = 0
-            if "迷宫诡域" in joined or "暗狱求生" in joined:
-                self._click_ocr_or_area(
-                    ("前往",),
-                    fallback_area="手册-迷宫诡域前往",
-                    reuse_ocr_map=self._last_ocr_map,
-                    rect_1080=(1250, 540, 1700, 730),
-                )
-                self._log_sync("快捷手册：点击「迷宫诡域：暗狱求生」右侧「前往」", force=True)
-                return self.round_wait(status="正在进入迷宫诡域", wait=1.8)
-
-            if "周期征讨" in joined:
-                self._click_ocr_or_area(
-                    ("周期征讨",),
-                    fallback_area="手册-周期征讨页签",
-                    reuse_ocr_map=self._last_ocr_map,
-                )
-                self._log_sync("快捷手册·作战：点击左侧「周期征讨」", force=True)
-                return self.round_wait(status="切换到周期征讨", wait=1.2)
-
-            self._click_ocr_or_area(
-                ("作战",),
-                fallback_area="手册-作战页签",
-                reuse_ocr_map=self._last_ocr_map,
-            )
-            self._log_sync("快捷手册：点击顶部「作战」页签", force=True)
-            return self.round_wait(status="切换到作战页签", wait=1.2)
-
-        if obs.phase == "ACTIVITY_HUB":
-            self.nav_non_world_streak = 0
-            if self._click_ocr_or_area(
-                ("拍卖大亨", "迷宫诡域"),
-                reuse_ocr_map=self._last_ocr_map,
-            ):
-                self._log_sync("活动页：点击「拍卖大亨 / 迷宫诡域」入口", force=True)
-                return self.round_wait(status="进入目标活动页", wait=1.5)
-            if self._click_ocr_or_area(
-                ("前往参与", "开始游戏", "进入活动", "立即参与", "前往"),
-                reuse_ocr_map=self._last_ocr_map,
-            ):
-                self._log_sync("活动页：点击「前往/进入」", force=True)
-                return self.round_wait(status="正在进入活动", wait=1.5)
-            return self.round_wait(status="等待活动页面加载", wait=1.2)
-
-        current_screen = self.check_and_update_current_screen()
-        if current_screen in ("大世界-普通", "大世界-勘域"):
-            self.nav_non_world_streak = 0
-            self.nav_esc_steps = 0
-            goto_fn = getattr(self, "round_by_goto_screen", None)
-            if self._lidu_misclick_count == 0 and callable(goto_fn):
-                self._log_sync(
-                    f"检测到当前位于 {current_screen}，优先使用原生导航跳转「快捷手册-作战」",
-                    force=True,
-                )
-                goto_res = goto_fn(screen=self.last_screenshot, screen_name="快捷手册-作战")
-                if goto_res is not None and (
-                    getattr(goto_res, "is_success", False) or getattr(goto_res, "is_wait", False)
-                ):
-                    return self.round_wait(status="原生导航打开快捷手册", wait=1.2)
-            self._log_sync(
-                f"检测到当前位于 {current_screen}，按 F2 快捷键打开快捷手册（防误点丽都城募）",
-                force=True,
-            )
-            smart_tap_key(
-                self.ctx,
-                "f2",
-                prefer_bg_virtual=self.config.enable_bg_virtual_click,
-            )
-            return self.round_wait(status="已按F2打开快捷手册等待展开", wait=1.5)
-
-        # 执行前校验画面：先尝试通用返回/关闭按钮，再逐步按 ESC 退回大世界，多步未回则走 BackToNormalWorld
-        self.nav_non_world_streak += 1
-        back_res = self.round_by_find_and_click_area(self.last_screenshot, "画面-通用", "返回")
-        if back_res.is_success:
-            self._log_sync(f"当前位于 {current_screen or '其他界面'}，点击返回按钮逐步退回大世界", force=True)
-            return self.round_wait(status="点击返回退回大世界", wait=1.1)
-        close_res = self.round_by_find_and_click_area(self.last_screenshot, "画面-通用", "关闭")
-        if close_res.is_success:
-            self._log_sync(f"当前位于 {current_screen or '其他界面'}，点击关闭按钮逐步退回大世界", force=True)
-            return self.round_wait(status="点击关闭退回大世界", wait=1.1)
-
-        if self.nav_esc_steps < 4:
-            self.nav_esc_steps += 1
-            self._log_sync(
-                f"当前位于 {current_screen or '其他界面'}，执行第 {self.nav_esc_steps}/4 步 ESC 返回大世界",
-                force=True,
-            )
-            smart_tap_key(
-                self.ctx,
-                "esc",
-                prefer_bg_virtual=self.config.enable_bg_virtual_click,
-            )
-            return self.round_wait(status=f"已按ESC({self.nav_esc_steps}/4)等待回大世界", wait=1.2)
-
-        self.nav_esc_steps = 0
-        self.nav_non_world_streak = 0
-        self._log_sync("连续 ESC 尚未回到大世界，调用原生 BackToNormalWorld 兜底返回大世界", force=True)
-        op = BackToNormalWorld(self.ctx, timeout_seconds=20)
-        op.execute()
-        return self.round_wait(status="已尝试返回大世界", wait=1.0)
+        return execute_enter_auction_lobby(
+            self,
+            tap_key_fn=smart_tap_key,
+            click_fn=smart_click_point,
+            back_to_world_cls=BackToNormalWorld,
+            logger=log,
+        )
 
     # ------------------------------------------------------------------
     # 节点 3：大厅选场匹配（匹配前先检查右侧头像并按需切换代理人）
@@ -2512,6 +2147,9 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="达到目标局数")
 
         obs = self._observe_frame()
+        room_err_res = self._handle_room_error_popup(obs)
+        if room_err_res is not None:
+            return room_err_res
         kicked_res = self._handle_kicked_return_popup(obs)
         if kicked_res is not None:
             return kicked_res
@@ -2577,6 +2215,9 @@ class AuctionAfkApp(ZApplication):
     @operation_node(name="选择代理人", node_max_retry_times=30)
     def select_agent(self) -> OperationRoundResult:
         obs = self._observe_frame()
+        room_err_res = self._handle_room_error_popup(obs)
+        if room_err_res is not None:
+            return room_err_res
         if obs.phase == "LOBBY":
             # 返回大厅后由 lobby_select_and_match 校验右侧徽章是否已切为目标代理人
             target_agent = self._effective_agent_id()
@@ -2587,7 +2228,11 @@ class AuctionAfkApp(ZApplication):
             return self.round_success(status="回到检测")
 
         joined = " ".join(str(k) for k in self._last_ocr_map)
-        if self._effective_agent_id() == "yeshunguang" and "品类揭示" in joined:
+        if (
+            self._effective_agent_id() == "yeshunguang"
+            and "品类揭示" in joined
+            and detect_lobby_equipped_agent(list(self._last_ocr_map.keys())) == "yeshunguang"
+        ):
             self._click_ocr_or_area(("确认选择", "确定", "确认"), reuse_ocr_map=self._last_ocr_map, press_time=0.20)
             self.agent_switch_done = True
             self._warmup_bridge_before_first_match(phase="CHAR_SELECT")
@@ -2624,6 +2269,13 @@ class AuctionAfkApp(ZApplication):
     @operation_node(name="等待匹配准备", node_max_retry_times=180)
     def wait_match_and_ready(self) -> OperationRoundResult:
         obs = self._observe_frame()
+        room_err_res = self._handle_room_error_popup(obs)
+        if room_err_res is not None:
+            if getattr(room_err_res, "kind", "") == "fail" or "停机" in str(getattr(room_err_res, "status", "")):
+                return room_err_res
+            if "已处理房间异常弹窗" in str(getattr(room_err_res, "status", "")):
+                return self.round_success(status="退回大厅重排", wait=1.5)
+            return room_err_res
         kicked_res = self._handle_kicked_return_popup(obs)
         if kicked_res is not None:
             return self.round_success(status="回到检测", wait=1.5)
@@ -2705,7 +2357,7 @@ class AuctionAfkApp(ZApplication):
         """返回本轮最大可购线索数（优先权威 footer 配额，缺失时菲奥娜 R1 按 2 处理）。"""
         if obs.shop_quota_max is not None and obs.shop_quota_max >= 1:
             return int(obs.shop_quota_max)
-        agent_id = (self._effective_agent_id() or "").strip().lower()
+        agent_id = (self._confirmed_agent_id() or self._effective_agent_id() or "").strip().lower()
         if agent_id == "fiona" and int(obs.round_num or 0) == 1:
             return 2
         return 1
@@ -2816,6 +2468,9 @@ class AuctionAfkApp(ZApplication):
             enable_clue_buy_ai=False if timeout_fallback else self.config.enable_clue_buy_ai,
             enable_early_auction_rush=False if timeout_fallback else bool(getattr(self.config, "enable_early_auction_rush", False)),
             clue_already_bought=already_bought,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.BUY_CLUE_SLOT:
@@ -2952,6 +2607,9 @@ class AuctionAfkApp(ZApplication):
                 enable_ref_floor_boost=self.config.enable_ref_floor_boost,
                 match_wait_seconds=5.0,
                 enable_early_auction_rush=bool(getattr(self.config, "enable_early_auction_rush", False)),
+                expected_match_epoch=self._bridge.last_match_epoch,
+                expected_session_id=self._plugin_session_id,
+                expected_match_seq=self._match_seq,
             )
             if inst_wait.command == CommandType.TRIGGER_EARLY_AUCTION:
                 return self._execute_early_auction(obs, inst_wait)
@@ -3060,6 +2718,9 @@ class AuctionAfkApp(ZApplication):
             bid_cooldown_remaining=cooldown_rem,
             enable_clue_auction_ai=False if timeout_fallback else self.config.enable_clue_auction_ai,
             enable_early_auction_rush=False if timeout_fallback else bool(getattr(self.config, "enable_early_auction_rush", False)),
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.BID_CLUE_AUCTION:
@@ -3096,6 +2757,81 @@ class AuctionAfkApp(ZApplication):
         self._decision_gate.clear_pending()
         self._log_sync(inst.reason)
         return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
+
+    def _update_final_bid_stop_lock(self, obs: FrameObservation) -> None:
+        """Codex §3.3 + v1.1.1：记录本局终局的明确停手指令（W=0 / effective_W=0 / stop / trade_allowed=False），确保后续 None 不得复活出价。"""
+        if self.config.strategy != "predictor_smart_play":
+            return
+        dec = obs.predictor_decision
+        if not isinstance(dec, dict) or not dec.get("ready"):
+            return
+        if is_decision_stale_or_busy(dec):
+            return
+        is_prov, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
+        if is_prov:
+            return
+        same_scope, _ = is_decision_same_match_round_phase(
+            dec,
+            expected_phase="FINAL_BID",
+            expected_round=obs.round_num,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
+        )
+        if not same_scope:
+            return
+        blocked, block_reason = is_decision_trade_blocked(dec)
+        if blocked:
+            self._final_bid_stop_locked = True
+            self._final_bid_stop_reason = block_reason
+            return
+        fb = dec.get("final_bid")
+        if not isinstance(fb, dict):
+            return
+        fb_action = str(fb.get("action") or "").strip().lower()
+        rec_btn = str(fb.get("recommended_button") or "").strip().lower()
+        rem_slots = fb.get("remaining_bid_slots")
+        raw_eff_walk = fb.get("effective_walk_away_bid")
+        raw_walk = fb.get("walk_away_bid")
+        raw_target = fb.get("target_bid")
+
+        explicit_stop = (
+            fb_action in ("stop", "fold")
+            or rec_btn == "none"
+            or (rem_slots is not None and int(rem_slots) <= 0)
+            or (raw_walk is not None and not isinstance(raw_walk, bool) and int(raw_walk) <= 0)
+            or (raw_eff_walk is not None and not isinstance(raw_eff_walk, bool) and int(raw_eff_walk) <= 0)
+            or (raw_target is not None and not isinstance(raw_target, bool) and int(raw_target) <= 0)
+        )
+        if explicit_stop:
+            self._final_bid_stop_locked = True
+            self._final_bid_stop_reason = str(
+                fb.get("stop_reason") or fb.get("reason") or "预测器已下发终局停手指令(W=0/stop)"
+            )
+            return
+
+        if dec.get("committed") is False or (
+            dec.get("contract_version") is not None and dec.get("committed") is not True
+        ):
+            return
+
+        w_status, w_ceiling, _ = _resolve_walk_away_ceiling(dec, fb)
+        has_contract_ver = dec.get("contract_version") is not None
+        target_ok = (
+            (raw_target is not None and not isinstance(raw_target, bool) and int(raw_target) > 0)
+            if has_contract_ver
+            else (raw_target is None or (not isinstance(raw_target, bool) and int(raw_target) > 0))
+        )
+        has_valid_bid = (
+            w_status == "positive"
+            and w_ceiling is not None
+            and w_ceiling > 0
+            and fb_action == "bid"
+            and target_ok
+        )
+        if has_valid_bid:
+            self._final_bid_stop_locked = False
+            self._final_bid_stop_reason = ""
 
     # ------------------------------------------------------------------
     # 节点 9：终局跟拍决策（预测器动态上限 + 公共最低价 ref_min 保底）
@@ -3149,29 +2885,58 @@ class AuctionAfkApp(ZApplication):
             want_decision and (self._bridge.last_busy or self._bridge.last_cache_reused)
         )
         dec_is_blocked, _ = is_decision_trade_blocked(obs.predictor_decision)
-        if (
-            not timeout_fallback
-            and not dec_is_stale_busy
-            and not dec_is_blocked
-            and isinstance(obs.predictor_decision, dict)
-            and obs.predictor_decision.get("committed") is False
-        ):
-            if self._final_bid_uncommitted_since <= 0.0:
-                self._final_bid_uncommitted_since = now_ts
-            allow_uncommitted = in_final_6s and ((now_ts - self._final_bid_uncommitted_since) >= 0.8)
-        else:
-            self._final_bid_uncommitted_since = 0.0
-            allow_uncommitted = False
-
-        # 2B.4 / 3B：当预测器处于 busy/stale 且未触发安全离线降级时，严禁发起新出价
-        if want_decision and not timeout_fallback and dec_is_stale_busy and not dec_is_blocked:
-            self._decision_gate.clear_pending()
-            self._log_sync("[终局安全] 预测器处于 stale/busy 状态，禁止发起新增出价，等待新鲜决策")
-            return self.round_wait(
-                status="预测器繁忙/缓存过期，等待新鲜决策",
-                wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+        dec_is_prov, dec_prov_reason = is_provisional_or_wait_decision(obs.predictor_decision, "FINAL_BID")
+        dec_same_scope, dec_scope_reason = is_decision_same_match_round_phase(
+            obs.predictor_decision,
+            expected_phase="FINAL_BID",
+            expected_round=obs.round_num,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
+        )
+        dec_uncommitted = (
+            isinstance(obs.predictor_decision, dict)
+            and (
+                obs.predictor_decision.get("committed") is False
+                or (
+                    obs.predictor_decision.get("contract_version") is not None
+                    and obs.predictor_decision.get("committed") is not True
+                )
             )
+        )
 
+        # v1.1.1 统一执行门禁：stale/busy/cached/provisional/refreshing/uncommitted/跨局决策严禁发起新出价（无任何绕过）
+        if want_decision and not timeout_fallback and not dec_is_blocked:
+            if dec_is_stale_busy:
+                self._decision_gate.clear_pending()
+                self._log_sync("[终局安全] 预测器处于 stale/busy/cached 状态，禁止发起新增出价，等待新鲜决策")
+                return self.round_wait(
+                    status="预测器繁忙/缓存过期，等待新鲜决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if dec_is_prov:
+                self._decision_gate.clear_pending()
+                self._log_sync(f"[终局安全] {dec_prov_reason or '预测器处于 provisional/refreshing 暂态'}，禁止发起新增出价")
+                return self.round_wait(
+                    status="预测器暂态刷新中，等待稳定决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if not dec_same_scope:
+                self._decision_gate.clear_pending()
+                self._log_sync(f"[终局安全] {dec_scope_reason}，禁止发起新增出价")
+                return self.round_wait(
+                    status="预测器决策局次/回合不匹配，等待新鲜决策",
+                    wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+                )
+            if dec_uncommitted:
+                self._decision_gate.clear_pending()
+                self._log_sync("[终局安全] 预测器决策尚未提交(committed=False)，严禁绕过等待确认")
+                return self.round_wait(
+                    status="等待预测器终局出价决策确认",
+                    wait=_paced_wait(0.20 if in_final_6s else 0.35),
+                )
+
+        self._update_final_bid_stop_lock(obs)
         cooldown_rem = max(
             0.0,
             self.bid_cooldown_sec - (now_ts - self.last_bid_submit_ts),
@@ -3188,7 +2953,10 @@ class AuctionAfkApp(ZApplication):
             match_wait_seconds=5.0,
             bid_cooldown_remaining=cooldown_rem,
             max_final_bid_cap=self.config.max_final_bid_cap,
-            allow_uncommitted_final_bid=allow_uncommitted,
+            prior_stop_locked=self._final_bid_stop_locked,
+            expected_match_epoch=self._bridge.last_match_epoch,
+            expected_session_id=self._plugin_session_id,
+            expected_match_seq=self._match_seq,
         )
 
         if inst.command == CommandType.SUBMIT_MIN_BID:
@@ -3399,7 +3167,7 @@ class AuctionAfkApp(ZApplication):
                         "phase": "SETTLEMENT",
                         "round_num": 4,
                         "arena": arena,
-                        "agent_id": self._effective_agent_id(),
+                        "agent_id": self._confirmed_agent_id(),
                         "plugin_session_id": self._plugin_session_id,
                         "plugin_match_seq": self._match_seq,
                         "settlement_value": push_val,

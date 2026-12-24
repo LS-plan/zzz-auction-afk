@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
-
 from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.widgets.app_setting.app_setting_flyout import AppSettingFlyout
 from one_dragon_qt.widgets.setting_card.combo_box_setting_card import (
@@ -12,6 +9,8 @@ from one_dragon_qt.widgets.setting_card.spin_box_setting_card import (
     SpinBoxSettingCard,
 )
 from one_dragon_qt.widgets.setting_card.switch_setting_card import SwitchSettingCard
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from . import const
 from .config import (
@@ -49,7 +48,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.strategy_opt = ComboBoxSettingCard(
             icon="",
             title="游玩/挂机策略",
-            content="推荐「预测器智能联动」",
+            content="联动预测器请先下载并激活(见README)",
             options_enum=AuctionStrategyEnum,
             margins=self.card_margins,
         )
@@ -76,7 +75,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.risk_opt = ComboBoxSettingCard(
             icon="",
             title="预测器风险偏好",
-            content="稳健/均衡/积极档位",
+            content="推荐均衡起步；积极档仍保留严格止损",
             options_enum=PredictorRiskProfileEnum,
             margins=self.card_margins,
         )
@@ -163,7 +162,7 @@ class AuctionAfkSettingFlyout(AppSettingFlyout):
         self.predictor_bridge_opt = SwitchSettingCard(
             icon="",
             title="联动本地预测器 (8765)",
-            content="同步画面并获取实时决策",
+            content="需1920×1080窗口化且已启动激活",
             margins=self.card_margins,
         )
         layout.addWidget(self.predictor_bridge_opt)

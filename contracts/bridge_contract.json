@@ -1,0 +1,334 @@
+{
+  "contract_version": "1.1.0",
+  "algo_epoch": 110,
+  "endpoint": {
+    "method": "POST",
+    "path": "/api/bridge/onedragon"
+  },
+  "venues": {
+    "dazhong": {
+      "display_name": "大众场",
+      "aliases": ["public", "dazhong", "大众场", "大众"],
+      "entry_fee": 0,
+      "opening_bid": 30000,
+      "bid_step": 20000,
+      "quick_step": 200000,
+      "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
+    },
+    "xingui": {
+      "display_name": "新贵场",
+      "aliases": ["upstart", "xingui", "新贵场", "新贵"],
+      "entry_fee": 50000,
+      "opening_bid": 250000,
+      "bid_step": 250000,
+      "quick_step": 1000000,
+      "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
+    },
+    "fuhao": {
+      "display_name": "富豪场",
+      "aliases": ["tycoon", "fuhao", "富豪场", "富豪"],
+      "entry_fee": 100000,
+      "opening_bid": 600000,
+      "bid_step": 500000,
+      "quick_step": 2000000,
+      "legal_bid_formula": "opening_bid + k * bid_step (k >= 0)"
+    }
+  },
+  "risk_profiles": {
+    "allowed": ["conservative", "balanced", "aggressive"],
+    "default": "balanced",
+    "cvar_lambda": {
+      "conservative": 0.35,
+      "balanced": 0.18,
+      "aggressive": 0.06
+    },
+    "no_extra_multiplier_rule": "Risk profile only adjusts Mean-CVaR lambda; AFK must not apply extra bid cap multipliers or double-clamp walk_away_bid with recommended_cap."
+  },
+  "request_schema": {
+    "required": ["phase"],
+    "properties": {
+      "phase": {
+        "type": "string",
+        "enum": [
+          "LOBBY",
+          "MATCHING",
+          "PREPARING",
+          "CLUE_BUY",
+          "CLUE_AUCTION",
+          "FINAL_BID",
+          "SETTLEMENT"
+        ]
+      },
+      "arena": {
+        "type": ["string", "null"],
+        "description": "Venue alias (public/dazhong, upstart/xingui, tycoon/fuhao)."
+      },
+      "round_num": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "current_highest_bid": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "my_pending_bid": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "countdown_sec": {
+        "type": ["number", "null"],
+        "minimum": 0
+      },
+      "risk_profile": {
+        "type": ["string", "null"],
+        "enum": ["conservative", "balanced", "aggressive", null]
+      },
+      "remaining_slots": {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "maximum": 5
+      },
+      "exec_latency_ms": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "plugin_match_seq": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "lobby_balance": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "wait_ms": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "seat_agents": {
+        "type": ["object", "null"]
+      },
+      "seats": {
+        "type": ["array", "null"]
+      },
+      "opponents": {
+        "type": ["array", "null"]
+      },
+      "kafka_status": {
+        "type": ["string", "null"]
+      },
+      "kafka_seat": {
+        "type": ["string", "null"]
+      },
+      "kafka_has_bid": {
+        "type": ["boolean", "null"]
+      },
+      "kafka_last_bid": {
+        "type": ["integer", "null"],
+        "minimum": 0
+      },
+      "kafka_timeline": {
+        "type": ["array", "null"]
+      },
+      "frame_jpeg_b64": {
+        "type": ["string", "null"]
+      }
+    }
+  },
+  "response_schema": {
+    "top_level_fields": {
+      "required": ["ok"],
+      "decision_envelope_fields": [
+        "contract_version",
+        "algo_epoch",
+        "ready",
+        "busy",
+        "phase",
+        "round_num",
+        "arena",
+        "decision_id",
+        "committed",
+        "refreshing",
+        "provisional",
+        "countdown_sec",
+        "trade_allowed",
+        "trade_block_reason",
+        "lock_guard_status",
+        "posterior_kind",
+        "decision_timeout_alert",
+        "prediction",
+        "clue_buy",
+        "clue_auction",
+        "early_auction",
+        "final_bid",
+        "outlook"
+      ]
+    },
+    "final_bid": {
+      "required": [
+        "action",
+        "walk_away_bid",
+        "effective_walk_away_bid",
+        "recommended_cap",
+        "target_bid",
+        "risk_profile"
+      ],
+      "action_enum": ["bid", "hold", "stop"],
+      "single_execution_contract": {
+        "authoritative_ceiling_fields": ["walk_away_bid", "effective_walk_away_bid", "target_bid"],
+        "display_only_fields": ["recommended_cap"],
+        "afk_verification_rule": "next_legal_bid <= target_bid <= min(effective_walk_away_bid, user_hard_cap)",
+        "forbid_recommended_cap_clamp": true
+      }
+    },
+    "decision_timeout_alert": {
+      "threshold_ratio": 0.5,
+      "required": ["active", "threshold_ratio"],
+      "optional": [
+        "match_epoch",
+        "round_num",
+        "phase",
+        "remaining_sec",
+        "window_sec",
+        "remaining_ratio",
+        "reason",
+        "message"
+      ],
+      "valid_decision_rules": {
+        "invalid_states": ["busy", "stale", "provisional", "cross_round_cache"],
+        "valid_terminal_actions": ["bid", "hold", "stop", "buy", "skip", "bid_slot"],
+        "unknown_countdown_must_not_trigger": true
+      }
+    }
+  },
+  "zero_walk_away_tri_state": {
+    "positive": {
+      "condition": "walk_away_bid > 0",
+      "meaning": "Positive walk-away ceiling; plugin may bid up to min(effective_walk_away_bid, user_hard_cap) on legal bid grid.",
+      "revive_allowed": false
+    },
+    "explicit_zero": {
+      "condition": "walk_away_bid == 0",
+      "meaning": "Explicit stop directive (action must be 'stop'); plugin must not place even an opening bid and must never override with fallback cap.",
+      "required_action": "stop",
+      "revive_allowed": false
+    },
+    "none_missing": {
+      "condition": "walk_away_bid is None",
+      "meaning": "Ceiling unavailable/not ready; must never revive a stopped bid or fall back to an optimistic cached ceiling.",
+      "revive_allowed": false,
+      "allowed_actions": ["hold", "stop"]
+    }
+  },
+  "stale_decision_semantics": {
+    "scope_key": ["match_epoch", "round_num", "phase"],
+    "non_executable_flags": ["busy", "provisional", "refreshing"],
+    "uncommitted_bid_must_wait": true,
+    "cross_round_reuse_forbidden": true,
+    "settlement_backward_compatible": true
+  },
+  "conformance_vectors": {
+    "valid_final_bid_cases": [
+      {
+        "id": "fuhao_opening_legal_bid",
+        "venue": "fuhao",
+        "risk_profile": "balanced",
+        "current_highest_bid": 0,
+        "next_legal_bid": 600000,
+        "final_bid": {
+          "action": "bid",
+          "walk_away_bid": 2600000,
+          "effective_walk_away_bid": 2600000,
+          "recommended_cap": 1600000,
+          "target_bid": 2100000,
+          "risk_profile": "balanced"
+        },
+        "user_hard_cap": 5000000,
+        "expected_executable": true
+      },
+      {
+        "id": "xingui_explicit_zero_stop",
+        "venue": "xingui",
+        "risk_profile": "conservative",
+        "current_highest_bid": 0,
+        "next_legal_bid": 250000,
+        "final_bid": {
+          "action": "stop",
+          "walk_away_bid": 0,
+          "effective_walk_away_bid": 0,
+          "recommended_cap": 0,
+          "target_bid": 0,
+          "risk_profile": "conservative"
+        },
+        "user_hard_cap": 3000000,
+        "expected_executable": false
+      },
+      {
+        "id": "dazhong_none_walk_away_no_revive",
+        "venue": "dazhong",
+        "risk_profile": "aggressive",
+        "current_highest_bid": 50000,
+        "next_legal_bid": 70000,
+        "final_bid": {
+          "action": "hold",
+          "walk_away_bid": null,
+          "effective_walk_away_bid": null,
+          "recommended_cap": 150000,
+          "target_bid": null,
+          "risk_profile": "aggressive"
+        },
+        "user_hard_cap": 500000,
+        "expected_executable": false
+      }
+    ],
+    "invalid_final_bid_cases": [
+      {
+        "id": "explicit_zero_cannot_bid",
+        "reason": "walk_away_bid == 0 violates explicit_zero stop invariant when action == 'bid'",
+        "final_bid": {
+          "action": "bid",
+          "walk_away_bid": 0,
+          "effective_walk_away_bid": 0,
+          "recommended_cap": 600000,
+          "target_bid": 600000,
+          "risk_profile": "balanced"
+        }
+      },
+      {
+        "id": "none_walk_away_cannot_bid",
+        "reason": "walk_away_bid is None must not revive bidding",
+        "final_bid": {
+          "action": "bid",
+          "walk_away_bid": null,
+          "effective_walk_away_bid": null,
+          "recommended_cap": 600000,
+          "target_bid": 600000,
+          "risk_profile": "balanced"
+        }
+      },
+      {
+        "id": "target_exceeds_effective_walk_away",
+        "reason": "target_bid must never exceed effective_walk_away_bid",
+        "final_bid": {
+          "action": "bid",
+          "walk_away_bid": 1600000,
+          "effective_walk_away_bid": 1600000,
+          "recommended_cap": 1600000,
+          "target_bid": 2100000,
+          "risk_profile": "balanced"
+        }
+      },
+      {
+        "id": "unknown_risk_profile",
+        "reason": "risk_profile must be conservative, balanced, or aggressive",
+        "final_bid": {
+          "action": "bid",
+          "walk_away_bid": 1600000,
+          "effective_walk_away_bid": 1600000,
+          "recommended_cap": 1100000,
+          "target_bid": 1100000,
+          "risk_profile": "yolo"
+        }
+      }
+    ]
+  }
+}

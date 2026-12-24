@@ -1,5 +1,5 @@
 APP_ID = "auction_afk"
-APP_NAME = "拍卖大亨挂机助手"
+APP_NAME = "千王之王 · 拍卖大亨挂机助手"
 DEFAULT_GROUP = False
 NEED_NOTIFY = True
 
@@ -47,6 +47,13 @@ ROI_FINAL_LEADERBOARD_1080: tuple[int, int, int, int] = (1150, 215, 1835, 705)
 ROI_FINAL_EXIT_SENTINEL_1080: tuple[int, int, int, int] = (560, 110, 1360, 420)
 ROI_FINAL_RIGHT_EXTENDED_1080: tuple[int, int, int, int] = (1080, 145, 1850, 1048)
 
+# 技能徽章定向 ROI（1920x1080 基准坐标，收紧识别范围避免全屏关键词混淆）
+ROI_LOBBY_SKILL_BADGE_1080: tuple[int, int, int, int] = (1630, 680, 1910, 945)
+ROI_IN_MATCH_P1_SKILL_BADGE_1080: tuple[int, int, int, int] = (40, 130, 360, 340)
+
+# 房间异常 / 双端不一致弹窗按钮限定安全区域（1920x1080 中央弹窗区，严格排除左上返回与局内右侧按钮）
+ROOM_ERROR_MODAL_BTN_RECT_1080: tuple[int, int, int, int] = (480, 480, 1440, 880)
+
 
 def canonical_arena_key(arena_key: str) -> str:
     """将英文/拼音/中文场次键统一归一化为 public / upstart / tycoon。"""
@@ -70,6 +77,19 @@ def compute_next_legal_bid(current_highest_bid: int, arena_key: str) -> int:
     start_bid = get_arena_min_start_bid(arena_key)
     cur = max(0, int(current_highest_bid or 0))
     return (cur + step) if cur > 0 else start_bid
+
+
+def is_legal_bid_on_grid(
+    bid: int,
+    arena_key: str,
+    *,
+    current_highest_bid: int = 0,
+) -> bool:
+    """校验目标出价是否严格落在当前场次/当前最高价对应的合法离散出价网格上。"""
+    step = get_arena_bid_step(arena_key)
+    origin = compute_next_legal_bid(current_highest_bid, arena_key)
+    val = int(bid)
+    return val >= origin and ((val - origin) % step == 0)
 
 
 ARENA_CLUE_AUCTION_STEPS: dict[str, int] = {

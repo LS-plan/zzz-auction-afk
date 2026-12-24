@@ -30,11 +30,11 @@ class AuctionStrategyEnum(Enum):
 
 
 class PredictorRiskProfileEnum(Enum):
-    """预测器智能联动风险偏好。"""
+    """预测器智能联动风险偏好（仅调整终拍风险厌恶系数，积极档仍保留严格止损线）。"""
 
-    CONSERVATIVE = ConfigItem("稳健保本（安全出价上限）", "conservative")
-    BALANCED = ConfigItem("均衡收益（推荐）", "balanced")
-    AGGRESSIVE = ConfigItem("积极竞拍（公允价值上限）", "aggressive")
+    CONSERVATIVE = ConfigItem("稳健（偏保守控制回撤）", "conservative")
+    BALANCED = ConfigItem("均衡（默认·推荐起步）", "balanced")
+    AGGRESSIVE = ConfigItem("积极（提高获拍·仍带止损）", "aggressive")
 
 
 class TargetMatchCountEnum(Enum):
