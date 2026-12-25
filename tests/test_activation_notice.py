@@ -82,7 +82,8 @@ def test_other_http_errors_are_not_activation(status, body):
         assert client.requires_activation is False
         assert client.request_decision({"phase": "FINAL_BID"}, timeout_sec=2.0) is None
         assert client.requires_activation is False
-        assert client.is_online is False
+        assert client.is_online is True
+        assert client.last_error_category == "http_error"
     finally:
         server.shutdown()
 

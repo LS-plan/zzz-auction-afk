@@ -137,9 +137,25 @@ __all__ = [
     "SETTLEMENT_FULL_BOARD_DWELL_SEC",
     "SETTLEMENT_MAX_DWELL_SEC",
     "STRATEGY_DISPLAY_NAMES",
+    "_format_bridge_kafka_seat",
     "_format_millions",
     "_format_wan",
 ]
+
+
+def _format_bridge_kafka_seat(raw: Any) -> str | None:
+    """将内部卡芙卡席位（2/3/4 或终局排行榜哨兵 9）转换为桥接契约要求的 `string | null`（"2P"/"3P"/"4P"/None）。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return f"{raw}P" if raw in (2, 3, 4) else None
+    if isinstance(raw, str):
+        s = raw.strip().upper()
+        if s in ("2", "3", "4"):
+            return f"{s}P"
+        if s in ("2P", "3P", "4P"):
+            return s
+    return None
 
 # 终局退出/结算/弹窗哨兵关键词（只要命中任一，立刻失效 BidIntent 并退出终局快路径）
 _FINAL_BID_EXIT_TOKENS: tuple[str, ...] = (
@@ -1403,6 +1419,8 @@ class AuctionAfkApp(ZApplication):
         )
         req_wait_ms = (180 if is_final_fast else 400) if request_decision else None
         max_match_clue_spend = int(getattr(self.config, "max_match_clue_spend", 0) or 0)
+        kafka_seat_raw = final_snap.kafka_seat if final_snap else self.match_kafka_seat
+        kafka_seat_text = _format_bridge_kafka_seat(kafka_seat_raw)
         bridge_payload: dict[str, Any] = {
             "source": "onedragon_auction_afk",
             "phase": phase,
@@ -1417,7 +1435,7 @@ class AuctionAfkApp(ZApplication):
             "is_leading": final_snap.is_leading if final_snap else None,
             "bid_chances_left": final_snap.bid_chances_left if final_snap else None,
             "kafka_status": final_snap.kafka_status if final_snap else self.match_kafka_status,
-            "kafka_seat": final_snap.kafka_seat if final_snap else self.match_kafka_seat,
+            "kafka_seat": kafka_seat_text,
             "kafka_has_bid": final_snap.kafka_has_bid if final_snap else self.match_kafka_ever_bid,
             "kafka_last_bid": self.match_kafka_last_bid if self.match_kafka_ever_bid else 0,
             "seat_agents": self._build_bridge_seat_agents(),
@@ -1487,6 +1505,8 @@ class AuctionAfkApp(ZApplication):
                         f"[拍卖挂机][预测器] 预测器计算繁忙，复用缓存/等待 "
                         f"(RTT={self._bridge.last_rtt_ms:.0f}ms, status={self._bridge.last_status})"
                     )
+                elif self._bridge.last_error_category in ("schema_error", "http_error"):
+                    self._emit_bridge_diagnostic(self._bridge.last_error_category)
                 elif self._bridge.is_online:
                     log.info(
                         f"[拍卖挂机][预测器] 预测器在线但决策尚未就绪 "
