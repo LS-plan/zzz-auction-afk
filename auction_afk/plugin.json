@@ -2,9 +2,9 @@
   "id": "auction_afk",
   "name": "千王之王",
   "cover": "cover.webp",
-  "summary": "千王之王（原拍卖大亨挂机助手），绝区零拍卖大亨全自动游玩与挂机插件（v1.1.1）：执行安全收口与三端契约统一（统一权威出价网格与网格校验、移除全部未提交绕过、禁止 W=0/None 复活与 provisional/refreshing/cached 交易、match_epoch 跨局缓存隔离、30/20/15 阶段窗口与健康检查契约 1.1.0/epoch 110 校验）、适配千王之王 v1.1.0+ 单一执行契约、限定徽章 ROI 根治皮肤星见雅误识别、房间异常安全恢复与 F2 防丢键。",
-  "version": "1.1.1",
-  "versionCode": 18,
+  "summary": "千王之王（原拍卖大亨挂机助手），绝区零拍卖大亨全自动游玩与挂机插件（v1.1.2）：品牌统一为「千王之王」并更新封面，修复预测器桥接席位字段规范化与异常状态码识别，持续完善执行安全收口、跨局缓存隔离与房间异常自动恢复。",
+  "version": "1.1.2",
+  "versionCode": 19,
   "author": {
     "name": "LS-plan",
     "url": "https://github.com/LS-plan"
