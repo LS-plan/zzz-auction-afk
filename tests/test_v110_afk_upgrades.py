@@ -805,8 +805,8 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
     assert meta["id"] == "auction_afk"
     assert const.APP_ID == "auction_afk"
-    assert meta["name"] == "千王之王 · 拍卖大亨挂机助手"
-    assert const.APP_NAME == "千王之王 · 拍卖大亨挂机助手"
+    assert meta["name"] == "千王之王"
+    assert const.APP_NAME == "千王之王"
     assert meta["cover"] == "cover.webp"
     assert meta["version"] == "1.1.1"
     assert meta["versionCode"] == 18
@@ -821,7 +821,7 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     assert 'version = "1.1.1"' in pyproject
 
     readme = (PLUGIN_REPO / "README.md").read_text(encoding="utf-8")
-    assert readme.startswith("# 千王之王 · 拍卖大亨挂机助手")
+    assert readme.startswith("# 千王之王")
 
     ci_yml = PLUGIN_REPO / ".github" / "workflows" / "ci.yml"
     assert ci_yml.is_file()

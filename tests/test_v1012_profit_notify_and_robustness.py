@@ -246,7 +246,7 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert pushed[0]["title"] == "一条龙通知"
     assert pushed[0]["image"] is app.last_screenshot
     body = pushed[0]["content"]
-    assert "【拍卖大亨收益战报】新贵场 · 预测器智能联动" in body
+    assert "【千王之王 · 收益战报】新贵场 · 预测器智能联动" in body
     assert "已完成：2 局（获拍 1 局 / 分红 1 局）" in body
     assert "本局实值：220.0万 | 本局盈亏：-15.3万" in body
     assert "累计净盈亏：+17.2万（最高 +32.5万 / 最低 -15.3万）" in body

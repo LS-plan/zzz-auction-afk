@@ -764,7 +764,7 @@ def test_v111_phase_windows_30_20_15_and_unknown_countdown_never_triggers_fallba
 def test_v111_manifest_and_version_sync() -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
     assert meta["id"] == "auction_afk"
-    assert meta["name"] == "千王之王 · 拍卖大亨挂机助手"
+    assert meta["name"] == "千王之王"
     assert meta["cover"] == "cover.webp"
     assert meta["version"] == "1.1.1"
     assert meta["versionCode"] == 18
