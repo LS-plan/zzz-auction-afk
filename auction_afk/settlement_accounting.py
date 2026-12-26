@@ -65,7 +65,7 @@ def format_profit_report(
     arena_cn = ARENA_DISPLAY_NAMES.get(app.config.effective_arena, app.config.effective_arena)
     strategy_cn = names_map.get(app.config.strategy, app.config.strategy)
     lines = [
-        f"【拍卖大亨收益战报】{arena_cn} · {strategy_cn}",
+        f"【千王之王 · 收益战报】{arena_cn} · {strategy_cn}",
         (
             f"已完成：{app.completed_matches} 局"
             f"（获拍 {app.session_won_matches} 局 / 分红 {app.session_dividend_matches} 局）"
@@ -151,7 +151,7 @@ def push_profit_notify(
 
     push_cfg = getattr(push_service, "push_config", None)
     send_img = bool(getattr(push_cfg, "send_image", False))
-    title = str(getattr(notify_config, "title", None) or "拍卖大亨收益战报")
+    title = str(getattr(notify_config, "title", None) or "千王之王 · 收益战报")
     content = app._format_profit_report(last_settlement=last_settlement)
 
     try:

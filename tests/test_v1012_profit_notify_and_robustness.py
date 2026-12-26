@@ -149,10 +149,10 @@ def _make_config(AuctionAfkConfig, **overrides):
 
 def test_v1012_version_and_config_defaults(monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.1.1"
-    assert meta["versionCode"] == 18
+    assert meta["version"] == "1.1.2"
+    assert meta["versionCode"] == 19
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.1"' in pyproject
+    assert 'version = "1.1.2"' in pyproject
 
     _, AuctionAfkConfig, ProfitNotifyModeEnum, _ = _install_od_stubs(monkeypatch)
     assert ProfitNotifyModeEnum.EVERY_5.value.value == 5
@@ -246,7 +246,7 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert pushed[0]["title"] == "一条龙通知"
     assert pushed[0]["image"] is app.last_screenshot
     body = pushed[0]["content"]
-    assert "【拍卖大亨收益战报】新贵场 · 预测器智能联动" in body
+    assert "【千王之王 · 收益战报】新贵场 · 预测器智能联动" in body
     assert "已完成：2 局（获拍 1 局 / 分红 1 局）" in body
     assert "本局实值：220.0万 | 本局盈亏：-15.3万" in body
     assert "累计净盈亏：+17.2万（最高 +32.5万 / 最低 -15.3万）" in body

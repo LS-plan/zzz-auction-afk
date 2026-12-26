@@ -35,7 +35,7 @@ import numpy as np
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
 PREDICTOR_RELEASES_URL = "https://github.com/zzz-auction/zzz-auction-predictor/releases"
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.1.2"
 MIN_COMPATIBLE_PREDICTOR_VERSION = "1.1.0"
 REQUIRED_BRIDGE_CONTRACT_VERSION = "1.1.0"
 REQUIRED_ALGO_EPOCH = 110
@@ -177,12 +177,47 @@ def _extract_predictor_timeout_alert(
     return None
 
 
+def _read_http_error_full_text(exc: urllib.error.HTTPError) -> str:
+    """安全读取并缓存 HTTPError 原始响应文本，避免二次读取（如 403 激活检测后打诊断日志）流为空。"""
+    cached = getattr(exc, "_cached_error_body_raw", None)
+    if isinstance(cached, str):
+        return cached
+    raw_text = ""
+    try:
+        raw_payload = exc.read()
+        if isinstance(raw_payload, bytes):
+            raw_text = raw_payload.decode("utf-8", errors="replace")
+        elif isinstance(raw_payload, str):
+            raw_text = raw_payload
+    except Exception:
+        raw_text = ""
+    try:
+        exc._cached_error_body_raw = raw_text
+    except Exception:
+        pass
+    return raw_text
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError, max_chars: int = 320) -> str:
+    """提取 HTTPError 响应体单行截断摘要（带异常实例级缓存，支持多次重复读取）。"""
+    raw_text = _read_http_error_full_text(exc)
+    compact = " ".join(raw_text.strip().splitlines()).strip()
+    limit = max(0, int(max_chars))
+    if limit <= 0 or not compact:
+        return ""
+    if len(compact) <= limit:
+        return compact
+    if limit > 3:
+        return f"{compact[: limit - 3]}..."
+    return compact[:limit]
+
+
 def _is_activation_error(exc: BaseException) -> bool:
     """预测器未激活时受保护接口返回 403 + `{"requires_activation": true}`。"""
     if not isinstance(exc, urllib.error.HTTPError) or exc.code != 403:
         return False
     try:
-        body = json.loads(exc.read().decode("utf-8", errors="ignore") or "{}")
+        body = json.loads(_read_http_error_full_text(exc) or "{}")
     except Exception:
         return False
     return bool(isinstance(body, dict) and body.get("requires_activation"))
@@ -257,6 +292,8 @@ class PredictorBridgeClient:
         self.incompatible_reason: str = ""
         self.predictor_version: str = ""
         self.last_error_category: str = ""
+        self.last_http_status: int | None = None
+        self.last_http_error_body: str = ""
         self.last_predictor_timeout_alert: dict[str, Any] | None = None
         self.server_needs_frame: bool | None = None
         self.last_status: str = "idle"
@@ -494,7 +531,7 @@ class PredictorBridgeClient:
         }
 
     def get_diagnostic_guidance(self, category: str | None = None) -> tuple[str, str]:
-        """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容」返回明确分类与可操作引导。"""
+        """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容 / 字段校验失败 / HTTP 异常」返回明确分类与可操作引导。"""
         cat = str(category or "").strip().lower()
         if not cat:
             if self.requires_activation:
@@ -512,6 +549,23 @@ class PredictorBridgeClient:
         if cat == "version_incompatible":
             detail = f"（{self.incompatible_reason}）" if self.incompatible_reason else ""
             return cat, f"{BRIDGE_DIAG_INCOMPATIBLE_HINT}{detail}"
+        if cat == "schema_error":
+            code_label = f"HTTP {self.last_http_status}" if self.last_http_status is not None else "HTTP 422"
+            body_part = f"；响应摘要：{self.last_http_error_body}" if self.last_http_error_body else ""
+            return (
+                cat,
+                f"本地预测器在线运行中（并非未启动），但桥接请求字段校验失败（{code_label}{body_part}）："
+                f"请前往 {PREDICTOR_RELEASES_URL} 将插件与 zzz-auction-predictor 升级至匹配版本；"
+                "当前将按公共最低价 ref_min 保底降级运行",
+            )
+        if cat == "http_error":
+            code_label = f"HTTP {self.last_http_status}" if self.last_http_status is not None else "HTTP 500"
+            body_part = f"；响应摘要：{self.last_http_error_body}" if self.last_http_error_body else ""
+            return (
+                cat,
+                f"本地预测器在线运行中（并非未启动），但服务端返回 HTTP 异常（{code_label}{body_part}）："
+                "请检查预测器服务端日志排查内部异常；当前将按公共最低价 ref_min 保底降级运行",
+            )
         if cat == "timeout":
             return cat, BRIDGE_DIAG_TIMEOUT_HINT
         if cat == "not_started":
@@ -538,6 +592,45 @@ class PredictorBridgeClient:
             self._diag_last_logged[cat] = cur
             return True, False
         return False, False
+
+    def _clear_http_error_state(self) -> None:
+        self.last_http_status = None
+        self.last_http_error_body = ""
+
+    def _record_http_error(
+        self,
+        exc: urllib.error.HTTPError,
+        *,
+        endpoint_label: str,
+    ) -> None:
+        """统一分类 HTTPError：服务端已返回 HTTP 状态码，严禁将 422/400/5xx 归入 not_started 离线。"""
+        code = int(exc.code)
+        body_snippet = _read_http_error_body(exc)
+        self.last_http_status = code
+        self.last_http_error_body = body_snippet
+        if _is_activation_error(exc):
+            self.is_online = True
+            self.requires_activation = True
+            self._consecutive_conn_failures = 0
+            self.last_status = "activation_required"
+            self.last_error_category = "activation_required"
+            return
+        self.requires_activation = False
+        if code in (404, 426):
+            self.is_online = False
+            self.version_incompatible = True
+            self.incompatible_reason = f"{endpoint_label}返回 HTTP {code}"
+            self.last_status = "version_incompatible"
+            self.last_error_category = "version_incompatible"
+            return
+        self.is_online = True
+        self._consecutive_conn_failures = 0
+        if code in (400, 422):
+            self.last_status = "schema_error"
+            self.last_error_category = "schema_error"
+        else:
+            self.last_status = f"http_{code}"
+            self.last_error_category = "http_error"
 
     def _record_connection_failure(self) -> None:
         """仅在连续 3 次真正连接失败（ConnectionRefused/不可达）后才判定离线。"""
@@ -806,6 +899,7 @@ class PredictorBridgeClient:
             req = urllib.request.Request(self.health_url, method="GET")
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
+                self._clear_http_error_state()
                 if raw:
                     data = json.loads(raw)
                     self._consecutive_conn_failures = 0
@@ -829,13 +923,7 @@ class PredictorBridgeClient:
                     return data
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
-                self.is_online = False
-                if exc.code in (404, 426):
-                    self.version_incompatible = True
-                    self.incompatible_reason = f"预测器健康接口返回 HTTP {exc.code}"
-                    self.last_error_category = "version_incompatible"
-                else:
-                    self.last_error_category = "not_started"
+                self._record_http_error(exc, endpoint_label="预测器健康接口")
             elif _is_timeout_error(exc):
                 self.last_error_category = "timeout"
             else:
@@ -901,6 +989,7 @@ class PredictorBridgeClient:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
                 self._record_rtt_ms((time.perf_counter() - t0) * 1000.0)
+                self._clear_http_error_state()
                 if raw:
                     data = json.loads(raw)
                     self.requires_activation = False
@@ -1003,23 +1092,8 @@ class PredictorBridgeClient:
                     return dec if isinstance(dec, dict) else None
         except Exception as exc:
             self._record_rtt_ms((time.perf_counter() - t0) * 1000.0)
-            if _is_activation_error(exc):
-                self.is_online = True
-                self.requires_activation = True
-                self._consecutive_conn_failures = 0
-                self.last_status = "activation_required"
-                self.last_error_category = "activation_required"
-            elif isinstance(exc, urllib.error.HTTPError):
-                self.is_online = False
-                self.requires_activation = False
-                if exc.code in (404, 426):
-                    self.version_incompatible = True
-                    self.incompatible_reason = f"预测器桥接接口返回 HTTP {exc.code}"
-                    self.last_status = "version_incompatible"
-                    self.last_error_category = "version_incompatible"
-                else:
-                    self.last_status = "http_error"
-                    self.last_error_category = "not_started"
+            if isinstance(exc, urllib.error.HTTPError):
+                self._record_http_error(exc, endpoint_label="预测器桥接接口")
             elif _is_timeout_error(exc):
                 # 单次或偶发超时绝不置 is_online=False，仅返回同局只读 cached 缓存（严禁新交易）
                 self.last_busy = True
@@ -1124,18 +1198,16 @@ class PredictorBridgeClient:
                     )
                     with urllib.request.urlopen(req, timeout=cur_timeout) as resp:
                         raw = resp.read().decode("utf-8", errors="ignore")
+                        self._clear_http_error_state()
                         if raw:
                             self.requires_activation = False
                             self._consecutive_conn_failures = 0
+                            if not self.version_incompatible:
+                                self.last_error_category = ""
                             self.apply_server_feedback(json.loads(raw))
                 except Exception as exc:
-                    if _is_activation_error(exc):
-                        self.is_online = True
-                        self.requires_activation = True
-                        self._consecutive_conn_failures = 0
-                    elif isinstance(exc, urllib.error.HTTPError):
-                        self.is_online = False
-                        self.requires_activation = False
+                    if isinstance(exc, urllib.error.HTTPError):
+                        self._record_http_error(exc, endpoint_label="预测器桥接接口")
                     elif not _is_timeout_error(exc):
                         self._record_connection_failure()
                 with self._push_lock:

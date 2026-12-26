@@ -1,5 +1,5 @@
 APP_ID = "auction_afk"
-APP_NAME = "千王之王 · 拍卖大亨挂机助手"
+APP_NAME = "千王之王"
 DEFAULT_GROUP = False
 NEED_NOTIFY = True
 
