@@ -87,6 +87,8 @@ from .state_parser import (
     detect_lobby_equipped_agent_from_ocr_map,
     detect_phase_and_round,
     extract_lobby_coins,
+    is_decision_authoritative_stop,
+    is_decision_rescue_pending,
     is_decision_same_match_round_phase,
     is_decision_stale_or_busy,
     is_decision_trade_blocked,
@@ -925,6 +927,18 @@ class AuctionAfkApp(ZApplication):
             self._active_bridge_timeout_alert = None
             return False
 
+        # v1.1.2 (P0-6): 预测器权威救援等待态 (rescue_status="pending") 或权威 fail-closed 停手
+        # (rescue_status="exhausted" / 非暂态 trade_allowed=False) 严禁触发 50% 超时降级为 None/ref_min/base_cap
+        if is_decision_rescue_pending(decision)[0]:
+            self._phase_timeout_triggered = False
+            self._active_bridge_timeout_alert = None
+            return False
+        if is_decision_authoritative_stop(decision)[0]:
+            self._phase_stable_decision_received = True
+            self._phase_timeout_triggered = False
+            self._active_bridge_timeout_alert = None
+            return False
+
         if self.config.strategy != "predictor_smart_play" or not self.config.enable_predictor_bridge:
             return False
 
@@ -1041,8 +1055,12 @@ class AuctionAfkApp(ZApplication):
                 expected_match_seq=self._match_seq,
             )
             blocked_trade, _ = is_decision_trade_blocked(dec)
+            rescue_pending_fb, _ = is_decision_rescue_pending(dec)
+            auth_stop_fb, _ = is_decision_authoritative_stop(dec)
             if (
-                not dec.get("ready")
+                rescue_pending_fb
+                or auth_stop_fb
+                or not dec.get("ready")
                 or dec.get("committed") is False
                 or (has_contract_ver and dec.get("committed") is not True)
                 or (has_contract_ver and dec.get("trade_allowed") is not True)
@@ -2779,16 +2797,15 @@ class AuctionAfkApp(ZApplication):
         return self.round_wait(status="线索抢拍观望", wait=inst.wait_seconds)
 
     def _update_final_bid_stop_lock(self, obs: FrameObservation) -> None:
-        """Codex §3.3 + v1.1.1：记录本局终局的明确停手指令（W=0 / effective_W=0 / stop / trade_allowed=False），确保后续 None 不得复活出价。"""
+        """Codex §3.3 + v1.1.1/v1.1.2：记录本局终局的明确停手指令（W=0 / effective_W=0 / stop / trade_allowed=False / rescue exhausted），确保后续 None 不得复活出价；rescue_status=pending 时绝不提前锁死。"""
         if self.config.strategy != "predictor_smart_play":
             return
         dec = obs.predictor_decision
-        if not isinstance(dec, dict) or not dec.get("ready"):
+        if not isinstance(dec, dict):
             return
         if is_decision_stale_or_busy(dec):
             return
-        is_prov, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
-        if is_prov:
+        if is_decision_rescue_pending(dec)[0]:
             return
         same_scope, _ = is_decision_same_match_round_phase(
             dec,
@@ -2799,6 +2816,16 @@ class AuctionAfkApp(ZApplication):
             expected_match_seq=self._match_seq,
         )
         if not same_scope:
+            return
+        auth_stop, auth_stop_reason = is_decision_authoritative_stop(dec)
+        if auth_stop:
+            self._final_bid_stop_locked = True
+            self._final_bid_stop_reason = auth_stop_reason
+            return
+        if not dec.get("ready"):
+            return
+        is_prov, _ = is_provisional_or_wait_decision(dec, "FINAL_BID")
+        if is_prov:
             return
         blocked, block_reason = is_decision_trade_blocked(dec)
         if blocked:
@@ -2890,17 +2917,32 @@ class AuctionAfkApp(ZApplication):
             self._active_bid_intent = None
             return self.round_success(status="回到检测")
 
+        dec_is_rescue_pending, dec_rescue_pending_reason = is_decision_rescue_pending(obs.predictor_decision)
+        dec_is_auth_stop, _ = is_decision_authoritative_stop(obs.predictor_decision)
         timeout_fallback = self._update_phase_timeout_tracker(
             "FINAL_BID",
             obs.round_num or 4,
             obs.countdown_sec,
             obs.predictor_decision,
         )
+        # v1.1.2 (P0-6) 双重防线：rescue_pending 与权威 fail-closed 停手绝不允许半程超时降级为 None/ref_min/base_cap
+        if dec_is_rescue_pending or dec_is_auth_stop:
+            timeout_fallback = False
         in_final_6s = (
             obs.countdown_sec is not None
             and 0 < obs.countdown_sec <= FINAL_BID_FAST_POLL_THRESHOLD_SEC
         )
         now_ts = time.monotonic()
+        if want_decision and dec_is_rescue_pending:
+            self._decision_gate.clear_pending()
+            self._log_sync(
+                f"[终局安全] {dec_rescue_pending_reason or '预测器后台深度救援模拟中(rescue_status=pending)'}，"
+                "继续等待新鲜决策（禁止离线降级）"
+            )
+            return self.round_wait(
+                status="预测器深度救援模拟中，等待新鲜决策",
+                wait=_paced_wait(FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35),
+            )
         dec_is_stale_busy = is_decision_stale_or_busy(obs.predictor_decision) or (
             want_decision and (self._bridge.last_busy or self._bridge.last_cache_reused)
         )
