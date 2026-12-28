@@ -641,8 +641,8 @@ def test_bridge_client_enforces_trade_allowed_false_on_lock_guard(monkeypatch) -
 
 def test_v1016_version_metadata() -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.1.2"
-    assert meta["versionCode"] == 19
-    assert "v1.1.2" in meta["summary"]
+    assert meta["version"] == "1.1.3"
+    assert meta["versionCode"] == 20
+    assert "v1.1.3" in meta["summary"]
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.2"' in pyproject
+    assert 'version = "1.1.3"' in pyproject
