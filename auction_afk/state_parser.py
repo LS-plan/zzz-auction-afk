@@ -170,13 +170,137 @@ def compute_exact_dividend(actual_value: int, winner_cost: int) -> int:
     return max(0, int(winner_cost) - int(actual_value)) // 4
 
 
+def _extract_rescue_status(decision: dict[str, Any]) -> str:
+    """提取决策字典中的 rescue_status（\"none\" | \"pending\" | \"completed\" | \"exhausted\"）。"""
+    containers: list[dict[str, Any]] = [decision]
+    for key in ("final_bid", "prediction"):
+        sub = decision.get(key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    for obj in containers:
+        raw = obj.get("rescue_status")
+        if raw is None or isinstance(raw, bool):
+            continue
+        norm = str(raw).strip().lower()
+        if norm:
+            return norm
+    return ""
+
+
+def is_decision_rescue_pending(decision: dict[str, Any] | None) -> tuple[bool, str]:
+    """判断预测器是否处于后台深度救援等待态（rescue_status == \"pending\" 或 refreshing 伴随 hold/rescue_pending）。
+
+    该状态为权威暂态等待：必须继续轮询等待救援结果，严禁半程超时降级为 None/ref_min/base_cap，
+    且严禁提前锁死终局停手标志 `_final_bid_stop_locked`。
+    """
+    if not isinstance(decision, dict):
+        return False, ""
+    pred = decision.get("prediction") if isinstance(decision.get("prediction"), dict) else {}
+    fb = decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else {}
+
+    def _pick_reason() -> str:
+        for candidate in (
+            fb.get("reason"),
+            decision.get("reason"),
+            decision.get("trade_block_reason"),
+            pred.get("trade_block_reason"),
+            fb.get("trade_block_reason"),
+            fb.get("stop_reason"),
+        ):
+            s = str(candidate or "").strip()
+            if s:
+                return s
+        return "预测器后台深度救援模拟中(rescue_status=pending)，继续等待新鲜决策"
+
+    rescue_status = _extract_rescue_status(decision)
+    if rescue_status == "pending":
+        return True, _pick_reason()
+    if rescue_status in ("exhausted", "completed"):
+        return False, ""
+
+    refreshing = bool(decision.get("refreshing")) or bool(pred.get("refreshing")) or bool(fb.get("refreshing"))
+    if not refreshing:
+        return False, ""
+
+    fb_action = str(fb.get("action") or decision.get("action") or "").strip().lower()
+    reason_blob = " ".join(
+        str(x or "")
+        for x in (
+            decision.get("reason"),
+            decision.get("reason_code"),
+            decision.get("trade_block_reason"),
+            pred.get("trade_block_reason"),
+            fb.get("reason"),
+            fb.get("trade_block_reason"),
+            fb.get("stop_reason"),
+        )
+    ).lower()
+    if fb_action == "hold" or "rescue_pending" in reason_blob:
+        return True, _pick_reason()
+    return False, ""
+
+
+def is_decision_authoritative_stop(decision: dict[str, Any] | None) -> tuple[bool, str]:
+    """判断预测器是否下发了权威失败关闭停手指令（严禁半程超时降级回离线 ref_min / base_cap）。
+
+    触发条件（任一满足且非 rescue_pending、非 stale/busy/cached）：
+    1. `rescue_status == \"exhausted\"`；
+    2. 明确 `trade_allowed == False`（含 `is_decision_trade_blocked`），且非 `refreshing`，
+       且 `walk_away_bid <= 0` 或 `walk_away_bid is None`（或 `final_bid` 缺失/action 为 stop/fold）。
+    """
+    if not isinstance(decision, dict):
+        return False, ""
+    if is_decision_stale_or_busy(decision):
+        return False, ""
+    if is_decision_rescue_pending(decision)[0]:
+        return False, ""
+
+    pred = decision.get("prediction") if isinstance(decision.get("prediction"), dict) else {}
+    fb = decision.get("final_bid") if isinstance(decision.get("final_bid"), dict) else {}
+    rescue_status = _extract_rescue_status(decision)
+    if rescue_status == "exhausted":
+        reason = str(
+            fb.get("stop_reason")
+            or decision.get("trade_block_reason")
+            or pred.get("trade_block_reason")
+            or fb.get("trade_block_reason")
+            or fb.get("reason")
+            or decision.get("reason")
+            or "预测器深度救援耗尽(rescue_status=exhausted)，权威停手"
+        )
+        return True, reason
+
+    refreshing = bool(decision.get("refreshing")) or bool(pred.get("refreshing")) or bool(fb.get("refreshing"))
+    if refreshing:
+        return False, ""
+
+    blocked, block_reason = is_decision_trade_blocked(decision)
+    if not blocked:
+        return False, ""
+
+    raw_walk = fb.get("walk_away_bid") if fb else None
+    raw_eff_walk = fb.get("effective_walk_away_bid") if fb else None
+    walk_non_positive_or_none = (
+        raw_walk is None
+        or (not isinstance(raw_walk, bool) and int(raw_walk) <= 0)
+        or (raw_eff_walk is not None and not isinstance(raw_eff_walk, bool) and int(raw_eff_walk) <= 0)
+    )
+    fb_action = str(fb.get("action") or decision.get("action") or "").strip().lower()
+    if walk_non_positive_or_none or fb_action in ("stop", "fold") or not fb:
+        return True, block_reason or "预测器权威禁止交易(trade_allowed=False)，严禁离线降级出价"
+    return False, ""
+
+
 def is_provisional_or_wait_decision(
     decision: dict[str, Any] | None,
     phase: str = "",
 ) -> tuple[bool, str]:
-    """判断预测器决策是否处于暂态（refreshing / provisional / provisional_stale_posterior）或显式 wait。"""
+    """判断预测器决策是否处于暂态（rescue_pending / refreshing / provisional / provisional_stale_posterior）或显式 wait。"""
     if not isinstance(decision, dict):
         return False, ""
+    rescue_pending, rescue_reason = is_decision_rescue_pending(decision)
+    if rescue_pending:
+        return True, rescue_reason
     pred = decision.get("prediction") if isinstance(decision.get("prediction"), dict) else {}
     if bool(decision.get("refreshing")) or bool(pred.get("refreshing")):
         return True, "预测器后验刷新中（refreshing=True），短重试暂不跳过"
@@ -1543,6 +1667,12 @@ def compute_dynamic_bid_cap(
     # 0. 预测器智能联动模式（核心闭环：端到端统一执行门禁 + 三态零放弃线不可复活 + 单一放弃线 min(W, effective_W)）
     if strategy == "predictor_smart_play":
         if isinstance(predictor_decision, dict):
+            rescue_pending, rescue_reason = is_decision_rescue_pending(predictor_decision)
+            if rescue_pending:
+                return 0, rescue_reason
+            auth_stop, auth_stop_reason = is_decision_authoritative_stop(predictor_decision)
+            if auth_stop:
+                return 0, auth_stop_reason
             if not predictor_decision.get("ready"):
                 return 0, "预测器决策尚未就绪(ready=False)，等待新鲜决策"
             if is_decision_stale_or_busy(predictor_decision):
@@ -2217,6 +2347,37 @@ def plan_next_instruction(
         # && next_legal <= target <= min(W, effective_W, enabled_user_cap) && target_on_grid
         if strategy == "predictor_smart_play" and isinstance(obs.predictor_decision, dict):
             dec = obs.predictor_decision
+            same_scope_fb, scope_fb_reason = is_decision_same_match_round_phase(
+                dec,
+                expected_phase="FINAL_BID",
+                expected_round=obs.round_num,
+                expected_match_epoch=expected_match_epoch,
+                expected_session_id=expected_session_id,
+                expected_match_seq=expected_match_seq,
+            )
+            if not same_scope_fb:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason=f"终局决策作用域不匹配（{scope_fb_reason}），禁止发起新增出价",
+                )
+            rescue_pending_fb, rescue_pending_reason = is_decision_rescue_pending(dec)
+            if rescue_pending_fb:
+                return ActionInstruction(
+                    command=CommandType.WAIT,
+                    dynamic_bid_cap=0,
+                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
+                    reason=rescue_pending_reason,
+                )
+            auth_stop_fb, auth_stop_reason = is_decision_authoritative_stop(dec)
+            if auth_stop_fb:
+                return ActionInstruction(
+                    command=CommandType.HOLD_OR_EAT_DIVIDEND,
+                    dynamic_bid_cap=0,
+                    wait_seconds=hold_wait_sec,
+                    reason=f"终局权威停手（{auth_stop_reason}），禁止离线降级出价，坐等结算吃25%败方分红",
+                )
             if not dec.get("ready"):
                 return ActionInstruction(
                     command=CommandType.WAIT,
@@ -2238,21 +2399,6 @@ def plan_next_instruction(
                     dynamic_bid_cap=0,
                     wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
                     reason=prov_fb_reason or "预测器终局评估处于 provisional/refreshing 暂态，禁止发起新增出价",
-                )
-            same_scope_fb, scope_fb_reason = is_decision_same_match_round_phase(
-                dec,
-                expected_phase="FINAL_BID",
-                expected_round=obs.round_num,
-                expected_match_epoch=expected_match_epoch,
-                expected_session_id=expected_session_id,
-                expected_match_seq=expected_match_seq,
-            )
-            if not same_scope_fb:
-                return ActionInstruction(
-                    command=CommandType.WAIT,
-                    dynamic_bid_cap=0,
-                    wait_seconds=FINAL_BID_FAST_POLL_INTERVAL_SEC if in_final_6s else 0.35,
-                    reason=f"终局决策作用域不匹配（{scope_fb_reason}），禁止发起新增出价",
                 )
 
         snap = obs.final_bid or FinalBidSnapshot(0, 0, False, None)
