@@ -583,6 +583,7 @@ class SettlementSnapshot:
     actual_value: int
     winner_cost: int
     net_delta: int
+    value_verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -2802,6 +2803,7 @@ def parse_settlement_snapshot_from_ocr_map(
             actual_value=0,
             winner_cost=0,
             net_delta=0,
+            value_verified=False,
         )
 
     img_h = int(frame_shape[0]) if len(frame_shape) >= 2 and int(frame_shape[0]) > 0 else 1080
@@ -2978,15 +2980,20 @@ def parse_settlement_snapshot_from_ocr_map(
         my_net_profit = non_winners.get("1P")
 
     raw_net_delta = int(my_net_profit) if my_net_profit is not None else 0
-    div_amount = compute_exact_dividend(actual_val, winner_cost)
+    val_plausible = is_plausible_settlement_value(actual_val, arena)
+    div_amount = (
+        compute_exact_dividend(actual_val, winner_cost)
+        if (val_plausible and winner_cost > 0)
+        else 0
+    )
     dividend = (not my_won) and (
         (div_amount > 0)
-        or ("焉知非福" in joined_all)
+        or (not val_plausible and "焉知非福" in joined_all)
         or (winner_cost == 0 and actual_val == 0 and raw_net_delta > 0)
     )
     net_delta = _sanitize_settlement_net_delta(
         won=my_won,
-        actual_val=actual_val,
+        actual_val=actual_val if val_plausible else 0,
         winner_cost=winner_cost,
         net_delta=raw_net_delta,
         dividend_triggered=dividend,
@@ -2998,6 +3005,7 @@ def parse_settlement_snapshot_from_ocr_map(
         actual_value=actual_val,
         winner_cost=winner_cost,
         net_delta=net_delta,
+        value_verified=val_plausible,
     )
 
 
@@ -3066,16 +3074,21 @@ def parse_settlement_snapshot(
         )
     )
 
-    div_amount = compute_exact_dividend(actual_val, winner_cost)
+    val_plausible = is_plausible_settlement_value(actual_val, arena)
+    div_amount = (
+        compute_exact_dividend(actual_val, winner_cost)
+        if (val_plausible and winner_cost > 0)
+        else 0
+    )
     dividend = (not won) and (
         (div_amount > 0)
-        or ("焉知非福" in joined)
+        or (not val_plausible and "焉知非福" in joined)
         or (winner_cost == 0 and actual_val == 0 and net_delta > 0)
     )
 
     net_delta = _sanitize_settlement_net_delta(
         won=won,
-        actual_val=actual_val,
+        actual_val=actual_val if val_plausible else 0,
         winner_cost=winner_cost,
         net_delta=net_delta,
         dividend_triggered=dividend,
@@ -3088,4 +3101,5 @@ def parse_settlement_snapshot(
         actual_value=actual_val,
         winner_cost=winner_cost,
         net_delta=net_delta,
+        value_verified=val_plausible,
     )

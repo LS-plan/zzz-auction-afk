@@ -35,7 +35,7 @@ import numpy as np
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
 PREDICTOR_RELEASES_URL = "https://github.com/zzz-auction/zzz-auction-predictor/releases"
-PLUGIN_VERSION = "1.1.3"
+PLUGIN_VERSION = "1.2.1"
 MIN_COMPATIBLE_PREDICTOR_VERSION = "1.1.0"
 REQUIRED_BRIDGE_CONTRACT_VERSION = "1.1.0"
 REQUIRED_ALGO_EPOCH = 110

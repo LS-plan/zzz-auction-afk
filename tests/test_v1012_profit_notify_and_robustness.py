@@ -149,10 +149,10 @@ def _make_config(AuctionAfkConfig, **overrides):
 
 def test_v1012_version_and_config_defaults(monkeypatch) -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.1.3"
-    assert meta["versionCode"] == 20
+    assert meta["version"] == "1.2.1"
+    assert meta["versionCode"] == 21
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.3"' in pyproject
+    assert 'version = "1.2.1"' in pyproject
 
     _, AuctionAfkConfig, ProfitNotifyModeEnum, _ = _install_od_stubs(monkeypatch)
     assert ProfitNotifyModeEnum.EVERY_5.value.value == 5
@@ -252,14 +252,15 @@ def test_v1012_profit_notify_interval_finish_and_coin_tracking(monkeypatch) -> N
     assert "累计净盈亏：+17.2万（最高 +32.5万 / 最低 -15.3万）" in body
     assert "4.45M → 4.62M" in body
 
-    # finish_all pushes finish notification and embeds compact summary in round_success status
+    # finish_all pushes ONE finish notification and embeds compact summary in round_success status
+    # (no @node_notify decorator to avoid duplicate end-of-task pushes)
     ctx.push_service.push_config.send_image = False
     res_fin = app.finish_all()
     assert len(pushed) == 2
     assert pushed[1]["image"] is None
     assert "已完成 2 局" in res_fin.status
     assert "净盈亏 +17.2万" in res_fin.status
-    assert getattr(AuctionAfkApp.finish_all, "_node_notify_kwargs", {}).get("detail") is True
+    assert getattr(AuctionAfkApp.finish_all, "_node_notify_kwargs", None) is None
 
 
 def test_v1012_profit_notify_off_disabled_and_missing_push_service(monkeypatch) -> None:

@@ -1,7 +1,9 @@
 APP_ID = "auction_afk"
 APP_NAME = "千王之王"
 DEFAULT_GROUP = False
-NEED_NOTIFY = True
+# 终局统一由 finish_all -> push_profit_notify(trigger="finish") 发送唯一一份完整战报，
+# 关闭 OneDragon 应用级通用完成推送（NEED_NOTIFY=False），避免任务结束时重复推送。
+NEED_NOTIFY = False
 
 ARENA_ENTRY_FEES: dict[str, int] = {
     "public": 0,

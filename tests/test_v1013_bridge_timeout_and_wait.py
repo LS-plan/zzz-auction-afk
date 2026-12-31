@@ -586,8 +586,11 @@ def test_v1013_settlement_2s_full_board_dwell_and_predictor_lock_early_release(m
     assert len(pushed) == 1
     assert pushed[0]["phase"] == "SETTLEMENT"
 
-    # 2) 满 2.0s 后放行记录并点击「下一步」
+    # 2) 满 2.0s 且连续 3 帧稳定一致后放行记录并点击「下一步」
     app._settlement_entered_ts = time.monotonic() - 2.1
+    r_wait2 = app.settlement_and_return()
+    assert r_wait2.kind == "wait"
+    assert "滚动稳定" in r_wait2.status
     r_done = app.settlement_and_return()
     assert r_done.kind == "wait"
     assert r_done.status == "结算点击下一步"

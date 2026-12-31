@@ -215,26 +215,34 @@ def test_settlement_rolling_counter_waits_for_two_identical_plausible_readings_a
     r3 = app.settlement_and_return()
     assert r3.kind == "wait" and "滚动稳定" in r3.status and clicks == [] and app.completed_matches == 0
 
-    # t=102.6: 2nd consecutive identical plausible 3,480,000 -> STABILIZED! Records & clicks 下一步
+    # t=102.6: 2nd consecutive identical plausible 3,480,000 -> still waits (needs >= 3 consecutive hits!)
     fake_clock["t"] = 102.6
     r4 = app.settlement_and_return()
-    assert r4.status == "结算点击下一步"
+    assert r4.kind == "wait" and "滚动稳定" in r4.status and clicks == [] and app.completed_matches == 0
+
+    # t=103.0: 3rd consecutive identical plausible 3,480,000 -> STABILIZED! Records & clicks 下一步
+    fake_clock["t"] = 103.0
+    r5 = app.settlement_and_return()
+    assert r5.status == "结算点击下一步"
     assert len(clicks) == 1
     assert app.completed_matches == 1
     entry = list(app._match_ledger.values())[-1]
     assert entry["actual_value"] == 3_480_000
+    assert entry["value_verified"] is True
 
-    # Bounded max dwell cap (4.5s): if OCR keeps returning 0, releases once elapsed >= 4.5s
+    # Bounded max dwell cap (10.0s): if OCR keeps returning 0, waits past 5.5s and releases once elapsed >= 10.0s
     app._reset_match_state()
     clicks.clear()
     fake_clock["t"] = 200.0
     app._observe_frame = lambda request_decision=False: _obs_with_val(0)
     assert app.settlement_and_return().kind == "wait" and clicks == []
-    fake_clock["t"] = 203.0  # past 2.0s min dwell, still < 4.5s max cap -> waits
+    fake_clock["t"] = 206.0  # past 5.5s old ceiling, still < 10.0s max cap -> waits
     assert app.settlement_and_return().kind == "wait" and clicks == []
-    fake_clock["t"] = 204.6  # >= 4.5s max cap -> releases so never stalls
+    fake_clock["t"] = 210.1  # >= 10.0s max cap -> releases as unverified so never stalls
     r_cap = app.settlement_and_return()
     assert r_cap.status == "结算点击下一步" and len(clicks) == 1
+    entry_cap = list(app._match_ledger.values())[-1]
+    assert entry_cap["value_verified"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +649,8 @@ def test_bridge_client_enforces_trade_allowed_false_on_lock_guard(monkeypatch) -
 
 def test_v1016_version_metadata() -> None:
     meta = json.loads((PLUGIN_REPO / "auction_afk" / "plugin.json").read_text(encoding="utf-8"))
-    assert meta["version"] == "1.1.3"
-    assert meta["versionCode"] == 20
-    assert "v1.1.3" in meta["summary"]
+    assert meta["version"] == "1.2.1"
+    assert meta["versionCode"] == 21
+    assert "v1.2.1" in meta["summary"]
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.3"' in pyproject
+    assert 'version = "1.2.1"' in pyproject

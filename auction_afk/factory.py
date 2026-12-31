@@ -85,6 +85,7 @@ class AuctionAfkFactory(ApplicationFactory):
             "cumulative_profit": 0,
             "recent": [],
         }
+        effective_dividend = bool(dividend_triggered) and (not bool(won))
         try:
             if stats_path.exists():
                 loaded = json.loads(stats_path.read_text(encoding="utf-8"))
@@ -93,7 +94,7 @@ class AuctionAfkFactory(ApplicationFactory):
             payload["total_matches"] = int(payload.get("total_matches", 0)) + 1
             if won:
                 payload["total_wins"] = int(payload.get("total_wins", 0)) + 1
-            if dividend_triggered:
+            if effective_dividend:
                 payload["total_dividend_hits"] = (
                     int(payload.get("total_dividend_hits", 0)) + 1
                 )
@@ -107,8 +108,8 @@ class AuctionAfkFactory(ApplicationFactory):
                     "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "strategy": strategy,
                     "arena": arena,
-                    "won": won,
-                    "dividend": dividend_triggered,
+                    "won": bool(won),
+                    "dividend": effective_dividend,
                     "net_delta": int(net_delta),
                 },
             )

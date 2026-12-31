@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .const import ARENA_BID_STEPS, get_arena_bid_step
 from .state_parser import (
     ARENA_DISPLAY_NAMES,
     SettlementSnapshot,
@@ -24,8 +25,68 @@ STRATEGY_DISPLAY_NAMES: dict[str, str] = {
 
 # 结算页满帧展开最短停留时间（秒），避免未展开完就点下一步导致丢帧或动画期误读
 SETTLEMENT_FULL_BOARD_DWELL_SEC: float = 2.0
-# 结算页盲盒价值滚动计数器等待稳态上限（秒），防 OCR 漏读时无限停留
-SETTLEMENT_MAX_DWELL_SEC: float = 4.5
+# 结算页盲盒价值滚动计数器等待稳态上限（秒）：富豪场 800w+ 滚动动画超过 5.5s，放宽至 10.0s
+SETTLEMENT_MAX_DWELL_SEC: float = 10.0
+# 滚动计数器提前结束等待所需的最少连续完全一致读数帧数
+SETTLEMENT_STABLE_CONSECUTIVE_HITS: int = 3
+
+
+def evaluate_winner_pnl_label(
+    *,
+    won: bool,
+    winner_pnl: int,
+    arena: str = "tycoon",
+) -> str:
+    """按场次比例缩放阈值，输出获拍者盈亏的定性评价标签（富豪场基准：+50w/-30w/-100w/+150w）。"""
+    scale = float(get_arena_bid_step(arena)) / float(ARENA_BID_STEPS["tycoon"])
+    pnl = int(winner_pnl)
+    if won:
+        big_win = round(500_000 * scale)
+        big_loss = -round(300_000 * scale)
+        if pnl >= big_win:
+            return "漂亮拿下（大赚）"
+        if pnl > 0:
+            return "稳健成交"
+        if pnl <= big_loss:
+            return "买贵亏多了（需复盘高估）"
+        return "小幅买贵"
+
+    opp_big_loss = -round(1_000_000 * scale)
+    opp_big_win = round(1_500_000 * scale)
+    if pnl <= opp_big_loss:
+        return "避坑成功（对手接盘大亏）"
+    if pnl < 0:
+        return "成功止损"
+    if pnl >= opp_big_win:
+        return "踏空可惜（让对手大赚）"
+    return "正常让拍"
+
+
+def _compute_strict_dividend(
+    *,
+    won: bool,
+    actual_value: int,
+    winner_cost: int,
+    value_verified: bool,
+    arena: str,
+    net_delta: int,
+    pred_dividend: bool | None = None,
+) -> bool:
+    """严格判定败方分红：仅在未获拍且实际获得 >0 分红（或已校验真值满足 exact_div > 0）时返回 True。
+
+    未校验/未稳定的滚动中段读数严禁传入 compute_exact_dividend。
+    """
+    if won:
+        return False
+    if (
+        value_verified
+        and is_plausible_settlement_value(actual_value, arena)
+        and int(winner_cost) > 0
+    ):
+        return compute_exact_dividend(int(actual_value), int(winner_cost)) > 0
+    if pred_dividend is True:
+        return True
+    return int(net_delta) > 0
 
 
 def _resolve_logger(logger: Any = None) -> Any:
@@ -72,14 +133,12 @@ def format_profit_report(
         ),
     ]
     if last_settlement is not None:
-        val_str = (
-            format_wan(last_settlement.actual_value)
-            if is_plausible_settlement_value(
-                last_settlement.actual_value,
-                app.config.effective_arena,
-            )
-            else "待核对"
+        arena = app.config.effective_arena
+        val_verified = bool(getattr(last_settlement, "value_verified", True)) and is_plausible_settlement_value(
+            last_settlement.actual_value,
+            arena,
         )
+        val_str = format_wan(last_settlement.actual_value) if val_verified else "待核对"
         match_line = (
             f"本局实值：{val_str} | "
             f"本局盈亏：{format_wan(last_settlement.net_delta, signed=True)}"
@@ -89,6 +148,30 @@ def format_profit_report(
         elif last_settlement.dividend_triggered:
             match_line += "（分红）"
         lines.append(match_line)
+
+        winner_label = "我方" if last_settlement.won else "对手"
+        if val_verified and last_settlement.winner_cost > 0:
+            winner_pnl = int(last_settlement.actual_value) - int(last_settlement.winner_cost)
+            eval_label = evaluate_winner_pnl_label(
+                won=last_settlement.won,
+                winner_pnl=winner_pnl,
+                arena=arena,
+            )
+            lines.append(
+                f"获拍者：{winner_label} | "
+                f"花费：{format_wan(last_settlement.winner_cost)} | "
+                f"获拍者盈亏：{format_wan(winner_pnl, signed=True)} | "
+                f"评价：{eval_label}"
+            )
+        else:
+            cost_str = (
+                format_wan(last_settlement.winner_cost)
+                if last_settlement.winner_cost > 0
+                else "待核对"
+            )
+            lines.append(
+                f"获拍者：{winner_label} | 花费：{cost_str} | 获拍者盈亏：待核对 | 评价：待核对"
+            )
     lines.append(
         f"累计净盈亏：{format_wan(app.session_net_delta, signed=True)}"
         f"（最高 {format_wan(app.session_best_delta, signed=True)} / "
@@ -134,11 +217,17 @@ def push_profit_notify(
     interval = int(getattr(app.config, "profit_notify_interval", 5))
     if interval < 0:
         return False
-    if trigger == "interval":
+    if trigger == "finish":
+        if bool(getattr(app, "_finish_notify_sent", False)):
+            return False
+    elif trigger == "interval":
         # 达到目标局数时由 finish_all 统一发送唯一一份完整终局战报，避免末尾连发两条冲突推送
         if app._check_target_reached():
             return False
         if interval <= 0 or app.completed_matches <= 0 or (app.completed_matches % interval) != 0:
+            return False
+        sent_intervals = getattr(app, "_notified_interval_counts", None)
+        if isinstance(sent_intervals, set) and int(app.completed_matches) in sent_intervals:
             return False
 
     notify_config = getattr(app.ctx, "notify_config", None)
@@ -160,6 +249,12 @@ def push_profit_notify(
             content=content,
             image=app.last_screenshot if send_img else None,
         )
+        if trigger == "finish":
+            app._finish_notify_sent = True
+        elif trigger == "interval":
+            sent_intervals = getattr(app, "_notified_interval_counts", None)
+            if isinstance(sent_intervals, set):
+                sent_intervals.add(int(app.completed_matches))
         return True
     except Exception as exc:
         _resolve_logger(logger).warning(f"[拍卖挂机][通知] 推送收益战报失败（已忽略）: {exc}")
@@ -211,16 +306,29 @@ def resolve_authoritative_settlement_fields(
     out_actual = int(st.actual_value)
     out_cost = int(st.winner_cost)
     out_won = bool(st.won)
-    out_dividend = bool(st.dividend_triggered)
     out_delta = int(st.net_delta)
+    out_value_verified = bool(getattr(st, "value_verified", True)) and is_plausible_settlement_value(
+        out_actual,
+        arena,
+    )
 
     if not (app.config.enable_predictor_bridge and app._bridge.is_online):
+        out_dividend = _compute_strict_dividend(
+            won=out_won,
+            actual_value=out_actual,
+            winner_cost=out_cost,
+            value_verified=out_value_verified,
+            arena=arena,
+            net_delta=out_delta,
+        )
         return {
             "actual_value": out_actual,
             "winner_cost": out_cost,
             "won": out_won,
             "dividend_triggered": out_dividend,
             "net_delta": out_delta,
+            "value_verified": out_value_verified,
+            "pred_dividend": None,
             "predictor_matched": False,
         }
 
@@ -241,7 +349,7 @@ def resolve_authoritative_settlement_fields(
     def _ingest_source(src: dict[str, Any], *, summary_top: dict[str, Any] | None = None) -> None:
         nonlocal predictor_matched, pred_actual, pred_cost, pred_won, pred_dividend, pred_profit
         predictor_matched = True
-        cand_actual = _extract_int(src, ("settled_total", "actual_total", "actual_value"))
+        cand_actual = _extract_int(src, ("settled_total", "actual_total", "actual_value", "truth_value"))
         if cand_actual is not None and is_plausible_settlement_value(cand_actual, arena):
             pred_actual = cand_actual
         cand_cost = _extract_int(src, ("winner_cost", "winner_bid"))
@@ -273,7 +381,20 @@ def resolve_authoritative_settlement_fields(
     if pred_actual is None or pred_cost is None or pred_profit is None:
         summary = app._bridge.fetch_telemetry_summary(timeout_sec=0.5)
         if isinstance(summary, dict):
+            expected_seq = app._match_seq if target_match_seq is None else int(target_match_seq)
             candidates: list[dict[str, Any]] = []
+            for map_key in ("settlements_by_seq", "by_match_seq", "matches_by_seq"):
+                seq_map = summary.get(map_key)
+                if isinstance(seq_map, dict) and expected_seq > 0:
+                    hit = seq_map.get(str(expected_seq)) or seq_map.get(expected_seq)
+                    if isinstance(hit, dict):
+                        candidates.append(hit)
+            for list_key in ("recent_matches", "matches", "recent_settlements"):
+                seq_list = summary.get(list_key)
+                if isinstance(seq_list, list):
+                    for item in seq_list:
+                        if isinstance(item, dict):
+                            candidates.append(item)
             for sub_key in ("last_match", "last_match_summary"):
                 sub = summary.get(sub_key)
                 if isinstance(sub, dict):
@@ -290,20 +411,21 @@ def resolve_authoritative_settlement_fields(
 
     if pred_actual is not None and is_plausible_settlement_value(pred_actual, arena):
         out_actual = pred_actual
+        out_value_verified = True
     if pred_cost is not None and pred_cost > 0:
         out_cost = pred_cost
     if pred_won is not None:
         out_won = pred_won
     if pred_profit is not None:
         out_delta = pred_profit
-    exact_div = compute_exact_dividend(out_actual, out_cost)
-    out_dividend = bool(
-        (not out_won)
-        and (
-            bool(pred_dividend)
-            or out_dividend
-            or exact_div > 0
-        )
+    out_dividend = _compute_strict_dividend(
+        won=out_won,
+        actual_value=out_actual,
+        winner_cost=out_cost,
+        value_verified=out_value_verified,
+        arena=arena,
+        net_delta=out_delta,
+        pred_dividend=pred_dividend,
     )
     return {
         "actual_value": out_actual,
@@ -311,6 +433,8 @@ def resolve_authoritative_settlement_fields(
         "won": out_won,
         "dividend_triggered": out_dividend,
         "net_delta": out_delta,
+        "value_verified": out_value_verified,
+        "pred_dividend": pred_dividend,
         "predictor_matched": predictor_matched,
     }
 
@@ -362,6 +486,7 @@ def finalize_and_flush_match_entry(
                 actual_value=int(entry["actual_value"]),
                 winner_cost=int(entry["winner_cost"]),
                 net_delta=int(entry["net_delta"]),
+                value_verified=bool(entry.get("value_verified", True)),
             )
             app._push_profit_notify(trigger="interval", last_settlement=st_final)
 
@@ -377,6 +502,7 @@ def latest_ledger_settlement_snapshot(app: Any) -> SettlementSnapshot | None:
         actual_value=int(entry["actual_value"]),
         winner_cost=int(entry["winner_cost"]),
         net_delta=int(entry["net_delta"]),
+        value_verified=bool(entry.get("value_verified", True)),
     )
 
 
@@ -390,6 +516,7 @@ def backfill_ledger_entry_from_predictor(app: Any, entry: dict[str, Any]) -> Non
         actual_value=int(entry["actual_value"]),
         winner_cost=int(entry["winner_cost"]),
         net_delta=int(entry["net_delta"]),
+        value_verified=bool(entry.get("value_verified", True)),
     )
     auth = app._resolve_authoritative_settlement_fields(
         cur_st,
@@ -399,15 +526,24 @@ def backfill_ledger_entry_from_predictor(app: Any, entry: dict[str, Any]) -> Non
         return
     arena = app.config.effective_arena
     cand_actual = int(auth["actual_value"])
-    if is_plausible_settlement_value(cand_actual, arena):
+    if bool(auth.get("value_verified", False)) and is_plausible_settlement_value(cand_actual, arena):
         entry["actual_value"] = cand_actual
+        entry["value_verified"] = True
     cand_cost = int(auth["winner_cost"])
     if cand_cost > 0:
         entry["winner_cost"] = cand_cost
     entry["won"] = bool(auth["won"])
-    exact_div = compute_exact_dividend(int(entry["actual_value"]), int(entry["winner_cost"]))
-    if not entry["won"] and (bool(auth["dividend_triggered"]) or exact_div > 0):
-        entry["dividend_triggered"] = True
+    if auth.get("pred_dividend") is not None:
+        entry["pred_dividend"] = auth["pred_dividend"]
+    entry["dividend_triggered"] = _compute_strict_dividend(
+        won=bool(entry["won"]),
+        actual_value=int(entry["actual_value"]),
+        winner_cost=int(entry["winner_cost"]),
+        value_verified=bool(entry.get("value_verified", True)),
+        arena=arena,
+        net_delta=int(entry["net_delta"]),
+        pred_dividend=entry.get("pred_dividend"),
+    )
 
 
 def flush_pending_match_entries(app: Any, *, allow_interval_notify: bool = False) -> None:
@@ -439,9 +575,15 @@ def reconcile_lobby_balance_pnl(
         old_delta = int(entry["net_delta"])
         app._backfill_ledger_entry_from_predictor(entry)
         entry["net_delta"] = real_delta
-        exact_div = compute_exact_dividend(int(entry["actual_value"]), int(entry["winner_cost"]))
-        if not entry["won"] and not entry["dividend_triggered"] and (real_delta > 0 or exact_div > 0):
-            entry["dividend_triggered"] = True
+        entry["dividend_triggered"] = _compute_strict_dividend(
+            won=bool(entry["won"]),
+            actual_value=int(entry["actual_value"]),
+            winner_cost=int(entry["winner_cost"]),
+            value_verified=bool(entry.get("value_verified", True)),
+            arena=app.config.effective_arena,
+            net_delta=real_delta,
+            pred_dividend=entry.get("pred_dividend"),
+        )
         entry["reconciled"] = True
         app._sync_session_stats_from_ledger()
         if real_delta != old_delta:

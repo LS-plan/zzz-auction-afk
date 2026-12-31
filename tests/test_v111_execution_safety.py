@@ -638,7 +638,7 @@ def test_v111_bridge_cache_isolated_by_match_epoch_session_seq_and_never_authori
 
 def test_v111_health_check_contract_version_algo_epoch_and_releases_url() -> None:
     assert PREDICTOR_RELEASES_URL == "https://github.com/zzz-auction/zzz-auction-predictor/releases"
-    assert PLUGIN_VERSION == "1.1.3"
+    assert PLUGIN_VERSION == "1.2.1"
     assert MIN_COMPATIBLE_PREDICTOR_VERSION == "1.1.0"
     assert REQUIRED_BRIDGE_CONTRACT_VERSION == "1.1.0"
     assert REQUIRED_ALGO_EPOCH == 110
@@ -662,7 +662,7 @@ def test_v111_health_check_contract_version_algo_epoch_and_releases_url() -> Non
         ({"ok": True, "version": "1.1.0", "contract_version": "1.1.0"}, "algo_epoch"),
         ({"ok": True, "version": "1.1.0", "contract_version": "1.0.0", "algo_epoch": 110}, "1.1.0"),
         ({"ok": True, "version": "1.1.0", "contract_version": "1.1.0", "algo_epoch": 100}, "110"),
-        ({"ok": True, "version": "1.1.1", "contract_version": "1.1.0", "algo_epoch": 110, "min_plugin_version": "1.2.0"}, "1.2.0"),
+        ({"ok": True, "version": "1.1.1", "contract_version": "1.1.0", "algo_epoch": 110, "min_plugin_version": "1.3.0"}, "1.3.0"),
     ]
     for payload, expected_token in bad_cases:
         ok, reason = check_predictor_compatibility(payload)
@@ -766,10 +766,10 @@ def test_v111_manifest_and_version_sync() -> None:
     assert meta["id"] == "auction_afk"
     assert meta["name"] == "千王之王"
     assert meta["cover"] == "cover.webp"
-    assert meta["version"] == "1.1.3"
-    assert meta["versionCode"] == 20
+    assert meta["version"] == "1.2.1"
+    assert meta["versionCode"] == 21
     assert const.APP_ID == "auction_afk"
-    assert PLUGIN_VERSION == "1.1.3"
+    assert PLUGIN_VERSION == "1.2.1"
 
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.3"' in pyproject
+    assert 'version = "1.2.1"' in pyproject

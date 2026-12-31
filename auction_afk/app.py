@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
-from one_dragon.base.operation.operation_notify import NotifyTiming, node_notify
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
@@ -49,8 +48,10 @@ from .predictor_bridge import (
 from .settlement_accounting import (
     SETTLEMENT_FULL_BOARD_DWELL_SEC,
     SETTLEMENT_MAX_DWELL_SEC,
+    SETTLEMENT_STABLE_CONSECUTIVE_HITS,
     STRATEGY_DISPLAY_NAMES,
     backfill_ledger_entry_from_predictor,
+    evaluate_winner_pnl_label,
     finalize_and_flush_match_entry,
     flush_pending_match_entries,
     format_compact_profit_summary,
@@ -80,7 +81,6 @@ from .state_parser import (
     KafkaStatus,
     SettlementSnapshot,
     _resolve_walk_away_ceiling,
-    compute_exact_dividend,
     detect_bought_clue_this_round,
     detect_in_match_p1_skill_badge,
     detect_lobby_equipped_agent,
@@ -138,7 +138,9 @@ __all__ = [
     "ROOM_ERROR_MODAL_BTN_RECT_1080",
     "SETTLEMENT_FULL_BOARD_DWELL_SEC",
     "SETTLEMENT_MAX_DWELL_SEC",
+    "SETTLEMENT_STABLE_CONSECUTIVE_HITS",
     "STRATEGY_DISPLAY_NAMES",
+    "evaluate_winner_pnl_label",
     "_format_bridge_kafka_seat",
     "_format_millions",
     "_format_wan",
@@ -327,6 +329,8 @@ class AuctionAfkApp(ZApplication):
         self._match_lobby_balance_before: int | None = None
         self._pending_lobby_pnl_index: int | None = None
         self._pending_lobby_pnl_delta: int | None = None
+        self._finish_notify_sent: bool = False
+        self._notified_interval_counts: set[int] = set()
         self.session_started_at: float = time.monotonic()
 
         # v1.0.13 导航/超时告警/终局提速/结算留帧状态
@@ -3195,7 +3199,7 @@ class AuctionAfkApp(ZApplication):
         elapsed_dwell = max(0.0, now_ts - self._settlement_entered_ts)
         predictor_locked = self._is_predictor_settlement_locked()
 
-        # 追踪盲盒价值滚动计数器稳态：需连续 2 帧读到相同合理非零值，防止动画中段（2.6万/32.3万/34.8万）误锁
+        # 追踪盲盒价值滚动计数器稳态：需连续 >= 3 帧读到完全一致的合理非零值，防止动画中段误锁
         st_pre = obs.settlement
         arena = self.config.effective_arena
         if st_pre is not None:
@@ -3214,12 +3218,12 @@ class AuctionAfkApp(ZApplication):
             if int(st_pre.winner_cost) > self._settlement_best_winner_cost:
                 self._settlement_best_winner_cost = int(st_pre.winner_cost)
 
-        counter_stable = self._settlement_stable_val_hits >= 2
+        counter_stable = self._settlement_stable_val_hits >= SETTLEMENT_STABLE_CONSECUTIVE_HITS
         max_dwell = max(self._settlement_dwell_sec, self._settlement_max_dwell_sec)
         need_min_dwell = elapsed_dwell < self._settlement_dwell_sec
         need_counter_stabilize = (not counter_stable) and (elapsed_dwell < max_dwell)
 
-        # 进入结算页后停留至满盘展开且滚动计数稳定（最短 2.0s、滚动未稳时上限 4.5s，或收到预测器严格 verified 锁定信号）
+        # 进入结算页后停留至满盘展开且滚动计数稳定（最短 2.0s、滚动未稳时上限 10.0s，或收到预测器严格 verified 锁定信号）
         if self._settlement_dwell_sec > 0.0 and not predictor_locked and (need_min_dwell or need_counter_stabilize):
             if self.config.enable_predictor_bridge and st_pre is not None:
                 push_val = st_pre.actual_value if is_plausible_settlement_value(st_pre.actual_value, arena) else None
@@ -3253,7 +3257,8 @@ class AuctionAfkApp(ZApplication):
             else:
                 self._log_sync(
                     f"结算页盲盒价值滚动稳定等待中（当前={st_pre.actual_value if st_pre else 0:,}，"
-                    f"稳定命中={self._settlement_stable_val_hits}/2，{elapsed_dwell:.1f}s / {max_dwell:.1f}s）"
+                    f"稳定命中={self._settlement_stable_val_hits}/{SETTLEMENT_STABLE_CONSECUTIVE_HITS}，"
+                    f"{elapsed_dwell:.1f}s / {max_dwell:.1f}s）"
                 )
                 wait_status = f"等待盲盒价值滚动稳定({elapsed_dwell:.1f}s/{max_dwell:.1f}s)"
             return self.round_wait(
@@ -3274,26 +3279,32 @@ class AuctionAfkApp(ZApplication):
             self._match_dirty = True
             self.settlement_recorded_for_match = True
             if st is not None:
-                # 若本帧瞬时丢数，回补停留期间曾稳定观测到的合理实值与花费
-                eff_st_actual = (
-                    int(st.actual_value)
-                    if is_plausible_settlement_value(st.actual_value, arena)
-                    else (
-                        self._settlement_best_actual_val
-                        if is_plausible_settlement_value(self._settlement_best_actual_val, arena)
-                        else int(st.actual_value)
+                # 仅当连续稳态读数达标（或单测关闭停留）时才采信本地 OCR 实值；
+                # 超时未稳定则置 value_verified=False（待核对），严禁把中段滚动值传入分红公式。
+                if self._settlement_dwell_sec <= 0.0:
+                    ocr_value_verified = bool(getattr(st, "value_verified", True)) and is_plausible_settlement_value(
+                        st.actual_value,
+                        arena,
                     )
-                )
+                else:
+                    ocr_value_verified = bool(
+                        counter_stable and is_plausible_settlement_value(st.actual_value, arena)
+                    )
+                eff_st_actual = int(st.actual_value) if ocr_value_verified else 0
                 eff_st_cost = int(st.winner_cost) if int(st.winner_cost) > 0 else self._settlement_best_winner_cost
-                st_seed = replace(st, actual_value=eff_st_actual, winner_cost=eff_st_cost)
+                st_seed = replace(
+                    st,
+                    actual_value=eff_st_actual,
+                    winner_cost=eff_st_cost,
+                    value_verified=ocr_value_verified,
+                )
                 auth = self._resolve_authoritative_settlement_fields(st_seed)
-                eff_actual = int(auth["actual_value"])
+                eff_value_verified = bool(auth.get("value_verified", False))
+                eff_actual = int(auth["actual_value"]) if eff_value_verified else 0
                 eff_cost = int(auth["winner_cost"])
                 eff_won = bool(auth["won"])
                 eff_delta = int(auth["net_delta"])
-                # 3C.5 精确整数分红再核验：D = max(0, winner_cost - actual_value) // 4
-                exact_div = compute_exact_dividend(eff_actual, eff_cost)
-                eff_dividend = bool((not eff_won) and (bool(auth["dividend_triggered"]) or exact_div > 0))
+                eff_dividend = bool(auth["dividend_triggered"])
                 entry: dict[str, Any] = {
                     "match_id": match_id,
                     "plugin_session_id": self._plugin_session_id,
@@ -3305,6 +3316,8 @@ class AuctionAfkApp(ZApplication):
                     "actual_value": eff_actual,
                     "winner_cost": eff_cost,
                     "net_delta": eff_delta,
+                    "value_verified": eff_value_verified,
+                    "pred_dividend": auth.get("pred_dividend"),
                     "reconciled": False,
                     "stats_written": False,
                     "notified": False,
@@ -3320,11 +3333,13 @@ class AuctionAfkApp(ZApplication):
                     actual_value=eff_actual,
                     winner_cost=eff_cost,
                     net_delta=eff_delta,
+                    value_verified=eff_value_verified,
                 )
 
+                val_log_str = f"{st_eff.actual_value:,}" if eff_value_verified else "待核对"
                 self._log_sync(
                     f"第 {self.completed_matches} 局结算({match_id}) | 获拍={st_eff.won} | "
-                    f"分红={st_eff.dividend_triggered} | 真值={st_eff.actual_value:,} | "
+                    f"分红={st_eff.dividend_triggered} | 真值={val_log_str} | "
                     f"暂定盈亏={st_eff.net_delta:+,}",
                     force=True,
                 )
@@ -3332,7 +3347,12 @@ class AuctionAfkApp(ZApplication):
                 # 中途接管无大厅基准余额时直接落盘
                 if self._match_lobby_balance_before is None or self._match_lobby_balance_before <= 0:
                     self._finalize_and_flush_match_entry(entry, allow_interval_notify=True)
-                if self.config.enable_predictor_bridge and is_plausible_settlement_value(st_eff.actual_value, arena):
+                if self.config.enable_predictor_bridge:
+                    push_actual = (
+                        st_eff.actual_value
+                        if (eff_value_verified and is_plausible_settlement_value(st_eff.actual_value, arena))
+                        else None
+                    )
                     self._bridge.push_async(
                         {
                             "source": "onedragon_auction_afk",
@@ -3342,12 +3362,12 @@ class AuctionAfkApp(ZApplication):
                             "agent_id": self._effective_agent_id(),
                             "plugin_session_id": self._plugin_session_id,
                             "plugin_match_seq": self._match_seq,
-                            "settlement_value": st_eff.actual_value,
+                            "settlement_value": push_actual,
                             "winner_cost": st_eff.winner_cost if st_eff.winner_cost > 0 else None,
                             "my_net_delta": st_eff.net_delta,
                             "my_won": st_eff.won,
                             "dividend_triggered": st_eff.dividend_triggered,
-                            "settlement_stable": True,
+                            "settlement_stable": eff_value_verified,
                         },
                         screen_rgb=self.last_screenshot,
                         force=True,
@@ -3422,20 +3442,22 @@ class AuctionAfkApp(ZApplication):
         return self.round_wait(status="战利品选物点击下一步", wait=1.4)
 
     # ------------------------------------------------------------------
-    # 节点 12：任务完成（触发运行完成通知）
+    # 节点 12：任务完成（由 _push_profit_notify 统一发送唯一一份完整终局战报，
+    # 不再叠加 @node_notify 与 const.NEED_NOTIFY，杜绝任务结束重复推送）
     # ------------------------------------------------------------------
     @node_from(from_name="检测当前画面", status="达到目标局数")
     @node_from(from_name="大厅选场匹配", status="达到目标局数")
     @node_from(from_name="结算归档返回", status="达到目标局数")
     @node_from(from_name="战利品选物", status="达到目标局数")
-    @node_notify(when=NotifyTiming.CURRENT_DONE, detail=True)
     @operation_node(name="任务完成")
     def finish_all(self) -> OperationRoundResult:
         if self._match_ledger:
             last_entry = list(self._match_ledger.values())[-1]
-            if not is_plausible_settlement_value(
-                int(last_entry.get("actual_value") or 0),
-                self.config.effective_arena,
+            if (not bool(last_entry.get("value_verified", True))) or (
+                not is_plausible_settlement_value(
+                    int(last_entry.get("actual_value") or 0),
+                    self.config.effective_arena,
+                )
             ):
                 self._backfill_ledger_entry_from_predictor(last_entry)
                 self._sync_session_stats_from_ledger()
