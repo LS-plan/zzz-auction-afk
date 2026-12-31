@@ -2,9 +2,9 @@
   "id": "auction_afk",
   "name": "千王之王",
   "cover": "cover.webp",
-  "summary": "千王之王（原拍卖大亨挂机助手），绝区零拍卖大亨全自动游玩与挂机插件（v1.2.2）：修复预测器下载引导链接指向官方公开发行仓库 Releases（解决原私有仓库 404 问题），同步更新 README 使用说明；保持与预测器 v1.1.0+ 完全兼容。",
-  "version": "1.2.2",
-  "versionCode": 22,
+  "summary": "千王之王（原拍卖大亨挂机助手），绝区零拍卖大亨全自动游玩与挂机插件（v1.2.3）：同步支持透传预测器单次运行会话到期提示（关闭预测器重开即可继续），避免误报为未激活；保持与预测器 v1.1.0+ 完全兼容。",
+  "version": "1.2.3",
+  "versionCode": 23,
   "author": {
     "name": "LS-plan",
     "url": "https://github.com/LS-plan"

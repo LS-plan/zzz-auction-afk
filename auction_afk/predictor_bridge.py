@@ -35,12 +35,16 @@ import numpy as np
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
 PREDICTOR_RELEASES_URL = "https://github.com/LS-plan/zzz-auction-predictor-releases/releases"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 MIN_COMPATIBLE_PREDICTOR_VERSION = "1.1.0"
 REQUIRED_BRIDGE_CONTRACT_VERSION = "1.1.0"
 REQUIRED_ALGO_EPOCH = 110
 BRIDGE_DIAG_RATE_LIMIT_SEC = 60.0
 
+SESSION_EXPIRED_HINT = (
+    "当前预测器运行会话已结束，请关闭预测器后重新打开即可继续；"
+    "或在插件设置里改用不依赖预测器的策略"
+)
 ACTIVATION_HINT = (
     "预测器尚未激活：若已有封测授权，请打开预测器输入签名码（可通过界面消息码核对授权）；"
     "若为新用户，请前往 https://github.com/LS-plan/zzz-auction-predictor-releases/releases 下载最新公测版，"
@@ -213,15 +217,30 @@ def _read_http_error_body(exc: urllib.error.HTTPError, max_chars: int = 320) -> 
     return compact[:limit]
 
 
+def _parse_json_dict(raw_text: str) -> dict[str, Any] | None:
+    try:
+        body = json.loads(raw_text or "{}")
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
 def _is_activation_error(exc: BaseException) -> bool:
-    """预测器未激活时受保护接口返回 403 + `{"requires_activation": true}`。"""
+    """预测器未激活或单次会话到期时受保护接口返回 403 + `{"requires_activation": true}`。"""
     if not isinstance(exc, urllib.error.HTTPError) or exc.code != 403:
         return False
-    try:
-        body = json.loads(_read_http_error_full_text(exc) or "{}")
-    except Exception:
-        return False
-    return bool(isinstance(body, dict) and body.get("requires_activation"))
+    body = _parse_json_dict(_read_http_error_full_text(exc))
+    return bool(body and body.get("requires_activation"))
+
+
+def _extract_session_expired_state(payload: dict[str, Any] | None) -> tuple[bool, str]:
+    """识别预测器单次运行会话到期信号（透传服务端 message，不在插件静态文案写死时长）。"""
+    if not isinstance(payload, dict):
+        return False, ""
+    if bool(payload.get("session_based")) and bool(payload.get("trial_expired")):
+        msg = str(payload.get("message") or "").strip()
+        return True, (msg or SESSION_EXPIRED_HINT)
+    return False, ""
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -289,6 +308,8 @@ class PredictorBridgeClient:
         self.last_settlement_hold_ms: int | None = None
         self.is_online: bool = False
         self.requires_activation: bool = False
+        self.session_expired: bool = False
+        self.activation_message: str = ""
         self.version_incompatible: bool = False
         self.incompatible_reason: str = ""
         self.predictor_version: str = ""
@@ -531,6 +552,12 @@ class PredictorBridgeClient:
             "error_category": self.last_error_category,
         }
 
+    def get_activation_hint(self) -> str:
+        """返回激活/会话到期引导：单次会话到期时优先透传预测器 message。"""
+        if self.session_expired:
+            return self.activation_message or SESSION_EXPIRED_HINT
+        return ACTIVATION_HINT
+
     def get_diagnostic_guidance(self, category: str | None = None) -> tuple[str, str]:
         """按「未启动 / 连接超时 / 尚未激活 / 版本不兼容 / 字段校验失败 / HTTP 异常」返回明确分类与可操作引导。"""
         cat = str(category or "").strip().lower()
@@ -546,7 +573,7 @@ class PredictorBridgeClient:
             elif not self.is_online:
                 cat = "not_started"
         if cat == "activation_required":
-            return cat, ACTIVATION_HINT
+            return cat, self.get_activation_hint()
         if cat == "version_incompatible":
             detail = f"（{self.incompatible_reason}）" if self.incompatible_reason else ""
             return cat, f"{BRIDGE_DIAG_INCOMPATIBLE_HINT}{detail}"
@@ -610,13 +637,19 @@ class PredictorBridgeClient:
         self.last_http_status = code
         self.last_http_error_body = body_snippet
         if _is_activation_error(exc):
+            body = _parse_json_dict(_read_http_error_full_text(exc))
+            sess_exp, sess_msg = _extract_session_expired_state(body)
             self.is_online = True
             self.requires_activation = True
+            self.session_expired = sess_exp
+            self.activation_message = sess_msg
             self._consecutive_conn_failures = 0
             self.last_status = "activation_required"
             self.last_error_category = "activation_required"
             return
         self.requires_activation = False
+        self.session_expired = False
+        self.activation_message = ""
         if code in (404, 426):
             self.is_online = False
             self.version_incompatible = True
@@ -906,6 +939,13 @@ class PredictorBridgeClient:
                     self._consecutive_conn_failures = 0
                     self.is_online = bool(data.get("ok"))
                     self.requires_activation = bool(data.get("requires_activation"))
+                    if self.requires_activation:
+                        sess_exp, sess_msg = _extract_session_expired_state(data)
+                        self.session_expired = sess_exp
+                        self.activation_message = sess_msg
+                    else:
+                        self.session_expired = False
+                        self.activation_message = ""
                     self.predictor_version = str(
                         data.get("version") or data.get("app_version") or ""
                     ).strip()
@@ -994,6 +1034,8 @@ class PredictorBridgeClient:
                 if raw:
                     data = json.loads(raw)
                     self.requires_activation = False
+                    self.session_expired = False
+                    self.activation_message = ""
                     self._consecutive_conn_failures = 0
                     self.is_online = True
                     if not self.version_incompatible:
@@ -1202,6 +1244,8 @@ class PredictorBridgeClient:
                         self._clear_http_error_state()
                         if raw:
                             self.requires_activation = False
+                            self.session_expired = False
+                            self.activation_message = ""
                             self._consecutive_conn_failures = 0
                             if not self.version_incompatible:
                                 self.last_error_category = ""

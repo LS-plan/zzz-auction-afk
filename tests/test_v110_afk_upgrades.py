@@ -808,8 +808,8 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     assert meta["name"] == "千王之王"
     assert const.APP_NAME == "千王之王"
     assert meta["cover"] == "cover.webp"
-    assert meta["version"] == "1.2.2"
-    assert meta["versionCode"] == 22
+    assert meta["version"] == "1.2.3"
+    assert meta["versionCode"] == 23
 
     cover_path = PLUGIN_REPO / "auction_afk" / "cover.webp"
     assert cover_path.is_file()
@@ -818,7 +818,7 @@ def test_v110_branding_cover_manifest_and_ci() -> None:
     assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
 
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.2"' in pyproject
+    assert 'version = "1.2.3"' in pyproject
 
     readme = (PLUGIN_REPO / "README.md").read_text(encoding="utf-8")
     assert readme.startswith("# 千王之王")

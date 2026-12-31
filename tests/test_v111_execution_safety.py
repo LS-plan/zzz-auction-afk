@@ -638,7 +638,7 @@ def test_v111_bridge_cache_isolated_by_match_epoch_session_seq_and_never_authori
 
 def test_v111_health_check_contract_version_algo_epoch_and_releases_url() -> None:
     assert PREDICTOR_RELEASES_URL == "https://github.com/LS-plan/zzz-auction-predictor-releases/releases"
-    assert PLUGIN_VERSION == "1.2.2"
+    assert PLUGIN_VERSION == "1.2.3"
     assert MIN_COMPATIBLE_PREDICTOR_VERSION == "1.1.0"
     assert REQUIRED_BRIDGE_CONTRACT_VERSION == "1.1.0"
     assert REQUIRED_ALGO_EPOCH == 110
@@ -766,10 +766,10 @@ def test_v111_manifest_and_version_sync() -> None:
     assert meta["id"] == "auction_afk"
     assert meta["name"] == "千王之王"
     assert meta["cover"] == "cover.webp"
-    assert meta["version"] == "1.2.2"
-    assert meta["versionCode"] == 22
+    assert meta["version"] == "1.2.3"
+    assert meta["versionCode"] == 23
     assert const.APP_ID == "auction_afk"
-    assert PLUGIN_VERSION == "1.2.2"
+    assert PLUGIN_VERSION == "1.2.3"
 
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.2"' in pyproject
+    assert 'version = "1.2.3"' in pyproject

@@ -41,7 +41,6 @@ from .nav_flow import (
     handle_room_error_popup,
 )
 from .predictor_bridge import (
-    ACTIVATION_HINT,
     BRIDGE_DIAG_RATE_LIMIT_SEC,
     PredictorBridgeClient,
 )
@@ -2028,7 +2027,7 @@ class AuctionAfkApp(ZApplication):
                 )
                 health = boot.get("health")
                 if boot.get("online") and self._bridge.requires_activation:
-                    bridge_str = "在线·尚未激活"
+                    bridge_str = "在线·会话已结束(请重开预测器)" if self._bridge.session_expired else "在线·尚未激活"
                 elif boot.get("version_incompatible") or self._bridge.version_incompatible:
                     bridge_str = f"版本不兼容({self._bridge.incompatible_reason or '请升级预测器'})"
                     self._emit_bridge_diagnostic("version_incompatible")
@@ -2059,13 +2058,14 @@ class AuctionAfkApp(ZApplication):
                 return self.round_fail(status=incompat_msg)
 
         if self.config.enable_predictor_bridge and self._bridge.requires_activation:
+            act_hint = self._bridge.get_activation_hint()
             if self.config.strategy == "predictor_smart_play":
-                # 智能联动离不开预测器：未激活时停下并明确告知，而不是悄悄降级成保底策略继续打
-                self._log_sync(f"[预测器] {ACTIVATION_HINT}", force=True)
-                return self.round_fail(status=ACTIVATION_HINT)
+                # 智能联动离不开预测器：未激活或会话到期时停下并明确告知，而不是悄悄降级成保底策略继续打
+                self._log_sync(f"[预测器] {act_hint}", force=True)
+                return self.round_fail(status=act_hint)
             if not self._activation_warned:
                 self._activation_warned = True
-                self._log_sync(f"[预测器] {ACTIVATION_HINT}（当前策略不依赖预测器，继续运行）", force=True)
+                self._log_sync(f"[预测器] {act_hint}（当前策略不依赖预测器，继续运行）", force=True)
 
         if self._check_target_reached():
             return self.round_success(status="达到目标局数")
