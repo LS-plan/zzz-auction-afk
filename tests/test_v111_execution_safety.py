@@ -11,7 +11,7 @@
 5. PredictorBridgeClient 按 match_epoch / plugin_session_id / plugin_match_seq / phase / round_num
    隔离缓存，且缓存结果强制标记 cached=True & trade_allowed=False，绝不授权新出价；
 6. 健康检查校验 contract_version=="1.1.0" 与 algo_epoch==110（旧版缺失字段明确报版本不兼容），
-   PREDICTOR_RELEASES_URL 指向 zzz-auction/zzz-auction-predictor；
+   PREDICTOR_RELEASES_URL 指向 LS-plan/zzz-auction-predictor-releases；
 7. 阶段窗口统一为 30 / 20 / 15 秒，倒计时未知（None）时禁止由墙钟伪造 50% 告警或触发交易降级；
 8. 版本号同步升级至 1.1.1 / versionCode 18 / PLUGIN_VERSION="1.1.1"。
 """
@@ -637,8 +637,8 @@ def test_v111_bridge_cache_isolated_by_match_epoch_session_seq_and_never_authori
 
 
 def test_v111_health_check_contract_version_algo_epoch_and_releases_url() -> None:
-    assert PREDICTOR_RELEASES_URL == "https://github.com/zzz-auction/zzz-auction-predictor/releases"
-    assert PLUGIN_VERSION == "1.2.1"
+    assert PREDICTOR_RELEASES_URL == "https://github.com/LS-plan/zzz-auction-predictor-releases/releases"
+    assert PLUGIN_VERSION == "1.2.2"
     assert MIN_COMPATIBLE_PREDICTOR_VERSION == "1.1.0"
     assert REQUIRED_BRIDGE_CONTRACT_VERSION == "1.1.0"
     assert REQUIRED_ALGO_EPOCH == 110
@@ -766,10 +766,10 @@ def test_v111_manifest_and_version_sync() -> None:
     assert meta["id"] == "auction_afk"
     assert meta["name"] == "千王之王"
     assert meta["cover"] == "cover.webp"
-    assert meta["version"] == "1.2.1"
-    assert meta["versionCode"] == 21
+    assert meta["version"] == "1.2.2"
+    assert meta["versionCode"] == 22
     assert const.APP_ID == "auction_afk"
-    assert PLUGIN_VERSION == "1.2.1"
+    assert PLUGIN_VERSION == "1.2.2"
 
     pyproject = (PLUGIN_REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.1"' in pyproject
+    assert 'version = "1.2.2"' in pyproject

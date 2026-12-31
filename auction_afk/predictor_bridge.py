@@ -34,15 +34,16 @@ import numpy as np
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 DEFAULT_BRIDGE_URL = f"{DEFAULT_BASE_URL}/api/bridge/onedragon"
-PREDICTOR_RELEASES_URL = "https://github.com/zzz-auction/zzz-auction-predictor/releases"
-PLUGIN_VERSION = "1.2.1"
+PREDICTOR_RELEASES_URL = "https://github.com/LS-plan/zzz-auction-predictor-releases/releases"
+PLUGIN_VERSION = "1.2.2"
 MIN_COMPATIBLE_PREDICTOR_VERSION = "1.1.0"
 REQUIRED_BRIDGE_CONTRACT_VERSION = "1.1.0"
 REQUIRED_ALGO_EPOCH = 110
 BRIDGE_DIAG_RATE_LIMIT_SEC = 60.0
 
 ACTIVATION_HINT = (
-    "预测器尚未激活：请打开预测器，把界面上的消息码发给开发者换取签名码完成激活；"
+    "预测器尚未激活：若已有封测授权，请打开预测器输入签名码（可通过界面消息码核对授权）；"
+    "若为新用户，请前往 https://github.com/LS-plan/zzz-auction-predictor-releases/releases 下载最新公测版，"
     "或在插件设置里改用不依赖预测器的策略"
 )
 BRIDGE_DIAG_NOT_STARTED_HINT = (
